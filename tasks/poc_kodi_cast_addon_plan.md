@@ -86,7 +86,7 @@ token, new for every cast).
   `Content-Range: bytes start-end/size`), or `UNSATISFIABLE` (416 with `Content-Range: bytes */size`).
   A missing, malformed or multi-range header serves the full file.
 - Body streamed from the file in 64 KiB chunks; client disconnects swallow `BrokenPipeError` /
-  `ConnectionResetError` and log at debug.
+  `ConnectionResetError` and log at debug through the `log` callable passed to `MediaServer`.
 - At cast end the server is shut down and closed (`shutdown()` then `server_close()`).
 
 ### Cast v2 client (`lib/proto.py`, `lib/cast.py`)
@@ -127,9 +127,11 @@ Namespaces and JSON payloads:
   Answers and unsolicited updates are `MEDIA_STATUS {"status": [{"mediaSessionId", "playerState":
   "PLAYING|BUFFERING|PAUSED|IDLE", "idleReason": "...", "currentTime": ...}]}`.
 
-`cast.py` — `CastClient(host, port=8009, envelope="full")`: `connect()` opens a TCP connection
+`cast.py` — `CastClient(host, port=8009, envelope="full", on_status=None, on_disconnect=None,
+log=None)`: `connect(sock=None)` opens a TCP connection
 (5 s timeout) and wraps it with an `ssl.SSLContext` (`verify_mode=CERT_NONE`,
-`check_hostname=False`; the device presents a self-signed certificate and trust is out of scope).
+`check_hostname=False`; the device presents a self-signed certificate and trust is out of scope);
+a `sock` passed in is used as-is, with no TCP open and no TLS wrap.
 `send(destination_id, namespace, payload_dict)` frames under a lock with that envelope variant.
 `request(destination_id, namespace, payload_dict, timeout)` inserts a fresh positive `requestId`
 into the payload (the `requestId` shown in the media payloads above is that one), registers a
@@ -142,15 +144,17 @@ status callback; its `MEDIA_STATUS` wait after `LOAD` is the payload returned by
 receiver's `reason`, and a receiver-namespace payload matching no pending slot (such as
 `LAUNCH_ERROR`) is logged by the reader rather than dropped. A reader thread reassembles frames,
 decodes, and routes each message:
-`RECEIVER_STATUS`/`MEDIA_STATUS` payloads always go to the registered status callback;
+`RECEIVER_STATUS`/`MEDIA_STATUS` payloads always go to the `on_status` callback;
 payloads with a `requestId` also complete the matching pending request (dict `requestId -> slot`).
-A heartbeat thread pings and calls the disconnect callback on timeout. `close()` stops threads and
-closes the socket.
+A heartbeat thread pings and calls the `on_disconnect` callback on timeout, reading the interval and
+timeout from the `HEARTBEAT_INTERVAL` (5 s) and `HEARTBEAT_TIMEOUT` (15 s) constants in `const.py`.
+`close()` stops threads and closes the socket.
 
 ### Session (`lib/session.py`)
 
-`CastSession` owns one cast from request to teardown; it takes `library_dir`, `device_host` and
-`bind_host` as plain arguments and does not import `kodi`. `SessionManager` holds a lock and the
+`CastSession` owns one cast from request to teardown; it takes `library_dir`, `device_host`,
+`bind_host`, the `log` callable and `client_factory=CastClient` as plain arguments and does not
+import `kodi`. `SessionManager` holds a lock and the
 single active session; the lock is held only while reading or swapping the active-session
 reference, never across the network waits in `start()`/`stop()`. `SessionManager` publishes a new
 session as the active one before `start()` begins its network waits, so a concurrent `stop()`
@@ -225,22 +229,23 @@ The only `lib` module importing `xbmc*` (settings, log, notification, addon-data
 other `lib` module imports with plain Python 3 and the tests run outside
 Kodi with fakes injected. Only `default.py` and `service.py` call it: they read the settings and
 the add-on-data path and pass the settings values (`library_dir`, `device_host`, `device_name`,
-`bind_host`) and the `control.json` path into `SessionManager`, `CastSession` and the control
-helpers as plain arguments. `default.py` is re-invoked per plugin call and reads `library_dir` and
-`device_name` on each invocation, while `service.py` keeps its startup values until a Kodi
-restart; after a settings change the listing can therefore show files from a new directory that
-the service still validates against the old one until restart. The entry-point scripts import
-`xbmcplugin`/`xbmcgui`/`xbmc` directly.
+`bind_host`), the `log` callable (`kodi.log`) and the `control.json` path into `SessionManager`,
+`CastSession` and the control helpers as plain arguments. `default.py` is re-invoked per plugin
+call and reads `library_dir` and `device_name` on each invocation, while `service.py` keeps its
+startup values until a Kodi restart; after a settings change the listing can therefore show files
+from a new directory that the service still validates against the old one until restart. The
+entry-point scripts import `xbmcplugin`/`xbmcgui`/`xbmc` directly.
 
 ### Probe tool for the cheap experiments (`tools/cast_probe.py`)
 
-A stdlib-only command-line script reusing `lib/proto.py`, `lib/cast.py`, `lib/media_server.py` and a
-thin session to cast an arbitrary local file to a given host without Kodi. Options: host, file,
-`--content-type` (override; MKV has no mime the receiver documents), `--connect-payload
-full|bare`, `--envelope full|minimal` (minimal omits `protocol_version` and `payload_type`). It
-prints every `MEDIA_STATUS` with timestamps and the timing line. It exists to answer the issue's
-two experiments — MKV/HEVC direct playback, and which `CastMessage` fields the Streamer insists
-on — and to debug the receiver without restarting Kodi.
+A stdlib-only command-line script reusing `lib/proto.py`, `lib/cast.py` and `lib/media_server.py` to
+cast an arbitrary local file to a given host without Kodi. It runs its own session steps (connect,
+`CONNECT`, `LAUNCH`, `LOAD`, status printing) over `CastClient` and `MediaServer` rather than using
+`CastSession`, and logs with `print`. Options: host, file, `--content-type` (override; MKV has no
+mime the receiver documents), `--connect-payload full|bare`, `--envelope full|minimal` (minimal omits
+`protocol_version` and `payload_type`). It prints every `MEDIA_STATUS` with timestamps and the
+timing line. It exists to answer the issue's two experiments — MKV/HEVC direct playback, and which
+`CastMessage` fields the Streamer insists on — and to debug the receiver without restarting Kodi.
 
 ### Repository layout
 
@@ -288,11 +293,12 @@ docs/cast-notes.md
    `decode`, `ProtoError`.
 6. `resources/lib/media_server.py`: `parse_range`, `MediaHandler`, `MediaServer` (start/stop,
    exposes `port` and `url_path`).
-7. `resources/lib/cast.py`: `CastClient` with connect/send/request/close, reader and heartbeat
-   threads, status and disconnect callbacks, `CastError`.
+7. `resources/lib/cast.py`: `CastClient` with connect/send/request/close, the `on_status`/
+   `on_disconnect`/`log` keywords, reader and heartbeat threads, `CastError`.
 8. `resources/lib/library.py`: `list_videos(dir)` (an empty listing when `dir` is missing or
    unreadable) and `resolve_file(dir, name)`.
-9. `resources/lib/session.py`: `CastSession` and `SessionManager` as specified above.
+9. `resources/lib/session.py`: `CastSession` (with its `log` and `client_factory` arguments) and
+   `SessionManager` as specified above.
 
 ### Phase 3 — Kodi entry points and control plane
 10. `resources/lib/control.py`: control server + client helpers.
@@ -307,7 +313,8 @@ docs/cast-notes.md
     inserts `<repo>/plugin.video.diop/resources/lib` (resolved from `__file__`) at the front of
     `sys.path` before importing `proto`, `cast`, …; the `lib` modules import each other by flat
     name; no `__init__.py` files anywhere (`plugin.video.diop` is not a valid package name).
-14. `tools/cast_probe.py` with the options above.
+14. `tools/cast_probe.py` with the options above, running its own session steps over `CastClient`
+    and `MediaServer`.
 15. `tests/` using stdlib `unittest` (see Testing Strategy).
 16. `docs/cast-notes.md` with the protocol facts the implementation fixes (namespaces, envelope
     fields, message shapes) and placeholder sections for the measurements and experiment answers
@@ -364,11 +371,11 @@ Automated, run from the repo root with `python3 -m unittest discover -s tests -v
 
 - `test_proto.py`: encode/decode round-trip; varint values around 127/128/16383; multi-byte
   payload; unknown fields skipped; truncated frame and bad wire type raise `ProtoError`.
-- `test_cast.py` (`CastClient` over a fake transport, e.g. a local socket pair): a frame split
-  across two reads and two frames in one read both decode and reach the callbacks; a `request()`
-  completes from the payload carrying its `requestId` and raises `CastError` on timeout; a missed
-  heartbeat (15 s without `PONG`, with the clock patched so the test does not wait) invokes the
-  disconnect callback.
+- `test_cast.py` (`CastClient` given a fake transport through `connect(sock=...)`): a frame split
+  across two reads and two frames in one read both decode and reach the `on_status` callback; a
+  `request()` completes from the payload carrying its `requestId` and raises `CastError` on
+  timeout; a missed heartbeat (no `PONG` within `const.HEARTBEAT_TIMEOUT`, patched small so the
+  test does not wait) invokes the `on_disconnect` callback.
 - `test_range_server.py` (real `ThreadingHTTPServer` on `127.0.0.1` over a temp file): full GET
   200 with `Content-Length` and `Accept-Ranges`; `bytes=0-1`, `bytes=N-`, suffix range → 206 with
   correct `Content-Range`, `Content-Length` and body; range past EOF → 416 with `bytes */size` and
@@ -377,13 +384,14 @@ Automated, run from the repo root with `python3 -m unittest discover -s tests -v
 - `test_library.py`: extension filter and sort; directories and dotfiles skipped; names with
   spaces and non-ASCII; missing or unreadable library dir → empty listing; `resolve_file` rejects
   `..`, separators and absent files.
-- `test_session.py` with a fake cast client implementing the same `CastClient` surface:
-  `start` → `LOAD` → `PLAYING` → `IDLE(FINISHED)` closes the server and sends receiver `STOP`;
-  `stop()` sends media `STOP` then receiver `STOP` and is idempotent; `start` while active stops
-  the first session; `LOAD` error or timeout raises `CastError` and cleans up; heartbeat
+- `test_session.py` with a fake cast client injected through `CastSession(...,
+  client_factory=...)`: `start` → `LOAD` → `PLAYING` → `IDLE(FINISHED)` closes the server and sends
+  receiver `STOP`; `stop()` sends media `STOP` then receiver `STOP` and is idempotent; `start` while
+  active stops the first session; `LOAD` error or timeout raises `CastError` and cleans up; heartbeat
   disconnect cleans up and moves to `failed`; status reflects each state; the `diop: timing` line
-  is logged once when the first `PLAYING` status carries `currentTime: 0` and a later status
-  reports `currentTime > 0`, and once with `none` when the cast ends before progress is ever seen.
+  captured by the injected `log` callable is logged once when the first `PLAYING` status carries
+  `currentTime: 0` and a later status reports `currentTime > 0`, and once with `none` when the cast
+  ends before progress is ever seen.
 - `test_control.py`: control server over loopback — `POST /cast` reaches the manager and returns
   ok/error; `GET /status`; `POST /stop`; client helpers report a clear error when `control.json`
   is missing.
@@ -418,26 +426,10 @@ Not automated (needs the real Streamer and the LAN), see Manual Verification.
    `--envelope minimal`; record which variants the Streamer accepts into `docs/cast-notes.md`.
    Not automated: same receiver dependency.
 
-## Open Questions
+## Decisions
 
-- **Logging sink for the `lib` modules** (Kodi helpers / Session / Cast v2 client / Media HTTP
-  server): `session.py`, `media_server.py` and `cast.py` must log (`diop:` timing lines,
-  `MEDIA_STATUS`, failures) but may not import `kodi`/`xbmc`. Whether to pass a `log` callable as a
-  plain argument alongside the settings (service supplies `kodi.log`, the probe prints, tests
-  capture), or to use a stdlib logger with a handler installed by the service?
-- **`CastClient` callback registration** (Cast v2 client): the status and disconnect callbacks are
-  referenced but the constructor is `CastClient(host, port=8009, envelope="full")` with no
-  callback parameters and no named attributes. Whether to add constructor keywords or documented
-  attributes?
-- **`CastClient` test seams for `test_cast.py`** (Cast v2 client / Testing Strategy): whether to
-  give `connect()` an optional pre-connected transport/socket (TLS wrap skipped when supplied)
-  for a fake transport, and to move the 5 s heartbeat interval and 15 s timeout into `const.py`
-  defaults read by the heartbeat thread so the test patches those constants instead of the clock?
-- **`CastSession` client injection for `test_session.py`** (Session / Testing Strategy): whether to
-  add an optional client/factory argument (defaulting to `CastClient`) so the fake cast client can
-  be injected?
-- **Probe tool seam** (Probe tool / Session): `CastSession.start(file_name)` validates the file
-  against `library_dir` and derives MIME from the extension, while `tools/cast_probe.py` casts an
-  arbitrary path with `--content-type`, `--connect-payload bare` and `--envelope minimal`. Whether
-  to give `CastSession` options the probe passes (path/MIME/connect-payload override) or state
-  explicitly that the probe runs its own session steps?
+- AFK: Logging — the `lib` modules that log (`cast.py`, `media_server.py`, `session.py`) take a `log` callable as a plain argument: `service.py` supplies `kodi.log`, the probe prints, tests capture.
+- AFK: `CastClient` callbacks — constructor keywords `on_status=None` and `on_disconnect=None`.
+- AFK: `CastClient` test seams — `connect(sock=None)` uses a supplied pre-connected socket and skips the TCP open and TLS wrap; the heartbeat interval (5 s) and timeout (15 s) are the `const.py` constants `HEARTBEAT_INTERVAL` and `HEARTBEAT_TIMEOUT`, read by the heartbeat thread.
+- AFK: Session client injection — `CastSession` takes `client_factory=CastClient`.
+- AFK: Probe seam — `tools/cast_probe.py` runs its own session steps over `CastClient` and `MediaServer`; `CastSession` gains no path/MIME/connect-payload options.
