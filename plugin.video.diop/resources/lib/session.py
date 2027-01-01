@@ -313,10 +313,13 @@ class CastSession:
         media_session_id = status.get("mediaSessionId")
         if media_session_id is not None and self._media_session_id is None:
             self._media_session_id = media_session_id
-        player_state = status.get("playerState")
+        reported_state = status.get("playerState")
+        player_state = const.effective_player_state(status)
         current_time = status.get("currentTime") or 0
         with self._lock:
             state = self._state
+        if reported_state == "IDLE" and player_state != "IDLE":
+            self._log("diop: ignoring media IDLE: extendedStatus playerState=%s" % player_state)
         if player_state == "IDLE":
             reason = status.get("idleReason")
             self._idle_event.set()

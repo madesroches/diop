@@ -518,6 +518,92 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(len(self.timing_lines()), 1)
         self.assertRegex(self.timing_lines()[0], r"^diop: timing load->playing=\d+ms currentTime>0=none$")
 
+    def test_load_reply_with_idle_and_extended_loading_keeps_the_cast_alive(self):
+        load_reply = {"type": "MEDIA_STATUS",
+                      "status": [{"mediaSessionId": 1, "playerState": "IDLE", "currentTime": 0,
+                                  "extendedStatus": {"playerState": "LOADING",
+                                                     "mediaSessionId": 1}}]}
+        self.configure = lambda client: client.replies.__setitem__((const.NS_MEDIA, "LOAD"), load_reply)
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        port = self.port_from_logs()
+        self.assertEqual(session.status(), {"state": const.STATE_LOADING, "file": "first video.mp4"})
+        self.assertEqual(self.state_log(), [const.STATE_CONNECTING, const.STATE_LAUNCHING,
+                                            const.STATE_LOADING])
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="STOP"), [])
+        self.assertEqual(client.payloads(namespace=const.NS_RECEIVER, kind="STOP"), [])
+        self.assertFalse(client.closed)
+        socket.create_connection(("127.0.0.1", port), 0.5).close()
+        self.assertEqual(self.timing_lines(), [])
+        needle = "diop: ignoring media IDLE: extendedStatus playerState=LOADING"
+        self.assertEqual(self.levels_of(needle), ["info"])
+        self.assertFalse(session._idle_event.is_set())
+
+        client.emit({"type": "MEDIA_STATUS",
+                     "status": [{"mediaSessionId": 1, "playerState": "PLAYING", "currentTime": 1.5}]})
+        self.assertEqual(session.status()["state"], const.STATE_PLAYING)
+        self.assertEqual(len(self.timing_lines()), 1)
+        self.assertRegex(self.timing_lines()[0], r"^diop: timing load->playing=\d+ms currentTime>0=\d+ms$")
+        client.emit({"type": "MEDIA_STATUS",
+                     "status": [{"mediaSessionId": 1, "playerState": "IDLE", "idleReason": "FINISHED"}]})
+        self.assertTrue(wait_for(lambda: session.status()["state"] == const.STATE_IDLE))
+        self.assertEqual(len(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")), 1)
+
+        second = self.make_session()
+        second.start("first video.mp4")
+        second_client = self.clients[1]
+        self.assertFalse(second._idle_event.is_set())
+        second.stop()
+        self.assertEqual(second.status()["state"], const.STATE_IDLE)
+        order = [(namespace, payload.get("type")) for _, namespace, payload in second_client.requests]
+        self.assertIn((const.NS_MEDIA, "STOP"), order)
+        self.assertIn((const.NS_RECEIVER, "STOP"), order)
+        self.assertLess(order.index((const.NS_MEDIA, "STOP")), order.index((const.NS_RECEIVER, "STOP")))
+
+    def test_idle_with_extended_playing_moves_to_playing_and_records_progress(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        client.emit({"type": "MEDIA_STATUS",
+                     "status": [{"mediaSessionId": 99, "playerState": "IDLE", "currentTime": 2.0,
+                                 "extendedStatus": {"playerState": "PLAYING", "mediaSessionId": 99}}]})
+        self.assertEqual(session.status()["state"], const.STATE_PLAYING)
+        self.assertEqual(len(self.timing_lines()), 1)
+        self.assertRegex(self.timing_lines()[0], r"^diop: timing load->playing=\d+ms currentTime>0=\d+ms$")
+        self.assertEqual(self.levels_of("diop: ignoring media IDLE: extendedStatus playerState=PLAYING"),
+                         ["info"])
+        self.assertFalse(session._idle_event.is_set())
+
+    def test_idle_with_extended_idle_still_tears_down(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        client.emit({"type": "MEDIA_STATUS",
+                     "status": [{"mediaSessionId": 99, "playerState": "IDLE",
+                                 "extendedStatus": {"playerState": "IDLE", "mediaSessionId": 99}}]})
+        self.assertTrue(wait_for(lambda: session.status()["state"] == const.STATE_IDLE))
+        self.assertEqual(len(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")), 1)
+        self.assertTrue(client.closed)
+        self.assertTrue(session._idle_event.is_set())
+        self.assertEqual(self.levels_of("ignoring media IDLE"), [])
+
+    def test_idle_reason_wins_over_a_stale_extended_playing(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        client.emit({"type": "MEDIA_STATUS",
+                     "status": [{"mediaSessionId": 99, "playerState": "IDLE",
+                                 "idleReason": "FINISHED",
+                                 "extendedStatus": {"playerState": "PLAYING",
+                                                    "mediaSessionId": 99}}]})
+        self.assertTrue(wait_for(lambda: session.status()["state"] == const.STATE_IDLE))
+        self.assertEqual(len(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")), 1)
+        self.assertTrue(client.closed)
+        self.assertTrue(session._idle_event.is_set())
+        self.assertEqual(self.levels_of("ignoring media IDLE"), [])
+        self.assertTrue(any("idle reason=FINISHED" in line for line in self.logs))
+
     def test_invalid_file_names_are_rejected_before_any_connection(self):
         session = self.make_session()
         for name in ("../first video.mp4", "absent.mp4", "sub/../first video.mp4", "", "folder",
