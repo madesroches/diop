@@ -157,7 +157,7 @@ it writes `addons.xml` with `write_bytes` and hashes exactly those bytes
   today.
 - **No CI Windows job in this change.** Adding `windows-latest` to `.github/workflows/ci.yml` would
   stop these from regressing, but it changes the CI shape (and its cost) beyond the issue's ask;
-  see Open Questions.
+  see Decisions.
 
 ## Documentation
 
@@ -167,8 +167,8 @@ already documents exactly what this plan adds: its shared-fakes clause names
 `portability.symlink_or_skip()` next to `fake_xbmc.install()` (with the modules that use each), and
 its `sys.path` sentence gains "…`plugin.video.diop/resources/lib` (and `tools/` for the tools tests,
 and `tests/` for a module importing `fake_xbmc` or `portability`) on `sys.path` before importing."
-Adding a Windows CI job later would bring a separate `AGENTS.md` Commands note (see Open
-Questions).
+Adding a Windows CI job later would bring a separate `AGENTS.md` Commands note (see
+Decisions).
 
 ## Testing Strategy
 
@@ -208,9 +208,9 @@ Windows 11 box that reported the issue:
    test named with its reason (`cannot create a symlink here: ...`, `chmod cannot make a directory
    unreadable on this platform`), so a skip can never be mistaken for a run.
 
-## Open Questions
+## Decisions
 
-1. Should `.github/workflows/ci.yml` gain a `windows-latest` job so these failures cannot regress
-   silently on the platform the dev box uses? (`ci.yml` is a single `ubuntu-latest` job and
-   `AGENTS.md` describes CI only as "tests + `build_repo.py`", so whether to add a second required
-   platform per PR — and the `AGENTS.md` Commands update that follows — is a maintainer choice.)
+- AFK: `.github/workflows/ci.yml` keeps its single `ubuntu-latest` job and gains no `windows-latest`
+  job in this change — issue #28 only asks for a green suite on the non-elevated Windows dev box,
+  and adding a second required platform per PR (with the `AGENTS.md` Commands update that follows)
+  changes CI shape and cost beyond that ask, so it stays a separate maintainer decision.
