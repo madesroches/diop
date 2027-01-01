@@ -121,9 +121,34 @@ model; the add-on works around them rather than solving them (see Playback).
   session (play/pause/seek/stop) and corrects drift, and mirrors Cast-side pause/resume/seek back
   to Kodi. Deferred: the proof of concept calls `setResolvedUrl(handle, False, ...)` after casting
   — only when Kodi supplied a real handle (`handle >= 0`; `RunPlugin` and `Player.Open` pass none)
-  — and keeps no player.
+  — and keeps no player. The UPnP renderer bridge below is the other way to give Kodi a
+  player (JSON-RPC state works, on-screen OSD/scrubber does not).
 - Rejected: letting Kodi play the real file too. It gives perfect player state for free, but the
   library machine would decode and render the video beside the TV, and the two clocks still drift.
+
+## UPnP renderer bridge (issue #24: pass)
+
+Measured on Kodi 21.3 (Omega) and 22.0-RC2 (Piers nightly), see `cast-notes.md` → "Spike: minimal
+UPnP MediaRenderer on Kodi (issue #24)" for the payloads and timings: a throwaway renderer (SSDP
++ device description + AVTransport:1/ConnectionManager:1/RenderingControl:1 SCPDs + SOAP + GENA)
+is discovered as a remote player ("Diop (living-room TV)"), picked by a `playercorefactory.xml`
+rule by name (or "Play using…"), and its `SetAVTransportURI`/`Play` drives the diop `CastSession`
+on the same library file while the TV keeps fetching the media from diop's media server.
+
+- What it buys (#23): Kodi owns a real player object for the cast. JSON-RPC (Yatse) reports
+  `playertype: remote`, live `time`/`totaltime`/`speed` from `GetPositionInfo`, pause/seek/stop,
+  and `Player.GetItem.file` is the item path `xbmc.Player().getPlayingFile()` returns; a
+  cast-side pause/stop reaches Kodi. No stub stream, no video through Kodi, no forked Kodi.
+- What it does not give: an on-screen Kodi OSD or scrubber. `CUPnPPlayer` leaves the GUI on the
+  Home window (only the skin's "now playing" label; `VideoOSD` never initialises).
+- Omega extra: the renderer has to implement GENA (SUBSCRIBE + initial NOTIFY carrying
+  `SinkProtocolInfo`), because Omega's `CMediaController` never calls
+  `ConnectionManager.GetProtocolInfo` (xbmc#29239); Kodi 22 calls it, so GENA is optional there
+  (behaviour measured on both).
+- Decision: #23 is unblocked as the route to Kodi-side player state; the stub-stream chain
+  (#5 → #6 → #7 → #8 → #9) stays the fallback if a real on-screen OSD/scrubber is required.
+  The renderer would live in the add-on (stdlib SSDP/GENA/SOAP, one file per concern), shipped
+  behind a setting.
 
 ## Android and the Play Store
 
@@ -163,7 +188,8 @@ no Play Store declaration.
 - Subtitle sidecars (SRT → WebVTT) are deferred: the receiver would need a second URL served by
   the media server, which serves exactly one file per cast.
 - Stub player: confirm a silent stream keeps Yatse's scrubber and transport happy on Kodi 21, and
-  what the library machine's screen shows during a cast.
+  what the library machine's screen shows during a cast. (With the UPnP renderer bridge there is
+  no on-screen OSD/scrubber at all — the stub stream would be the way to get one.)
 - PGS-only and DTS-only files are refused; transcoding them (to WebVTT / AAC) stays deferred.
 - Remote access: iroh returns later as a second transport, or not at all?
 - More than one TV?

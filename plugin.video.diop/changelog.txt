@@ -1,3 +1,6 @@
+v0.3.2
+- Version bump only: no user-visible change (the UPnP renderer spike #24 is recorded in
+  the notes).
 v0.3.1
 - Version bump only: no user-visible change.
 v0.3.0
