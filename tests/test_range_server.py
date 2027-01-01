@@ -9,7 +9,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
                                 "plugin.video.diop", "resources", "lib"))
 
 import media_server
-from media_server import UNSATISFIABLE, MediaServer, parse_range
+import stub
+from media_server import UNSATISFIABLE, FileSource, MediaServer, parse_range
 
 
 class ParseRangeTest(unittest.TestCase):
@@ -200,6 +201,84 @@ class RangeServerTest(unittest.TestCase):
     def test_requests_are_logged_through_the_log_callable(self):
         self.get(self.server.url_path)
         self.assertTrue(any("diop: media" in line for line in self.logs))
+
+    def test_the_file_is_read_through_a_file_source(self):
+        self.assertIsInstance(self.server.source, FileSource)
+        self.assertEqual(self.server.source.name, "video.mp4")
+        self.assertEqual(self.server.source.content_type, "video/mp4")
+        self.assertEqual(self.server.size, len(self.CONTENT))
+
+
+class StubSourceServerTest(unittest.TestCase):
+    """A MediaServer over a synthetic source (the silence stub) instead of a file on disk."""
+
+    def setUp(self):
+        self.silence = stub.SilenceStub(1.0)
+        self.logs = []
+        self.server = MediaServer(self.silence, "127.0.0.1",
+                                  log=lambda message, level="info": self.logs.append(message))
+        self.server.start()
+        self.addCleanup(self.server.stop)
+        self.conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=5)
+        self.addCleanup(self.conn.close)
+        self.body = stub.wav_header(self.silence.data_size) + stub.SILENCE_BYTE * self.silence.data_size
+
+    def get(self, path, method="GET", headers=None):
+        self.conn.request(method, path, headers=headers or {})
+        response = self.conn.getresponse()
+        body = response.read()
+        return response, body
+
+    def test_the_stub_url_carries_the_token_and_its_name(self):
+        self.assertRegex(self.server.url_path, r"^/[0-9a-f]{32}/stub\.wav$")
+        self.assertEqual(self.server.content_type, "audio/wav")
+        self.assertEqual(self.server.size, 44 + self.silence.data_size)
+
+    def test_full_get_is_the_header_and_the_fill(self):
+        response, body = self.get(self.server.url_path)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "audio/wav")
+        self.assertEqual(response.getheader("Accept-Ranges"), "bytes")
+        self.assertEqual(response.getheader("Content-Length"), str(self.silence.size))
+        self.assertEqual(body, self.body)
+
+    def test_head_matches_the_get(self):
+        response, body = self.get(self.server.url_path, method="HEAD")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "audio/wav")
+        self.assertEqual(response.getheader("Accept-Ranges"), "bytes")
+        self.assertEqual(response.getheader("Content-Length"), str(self.silence.size))
+        self.assertEqual(body, b"")
+
+    def test_a_range_inside_the_data_is_fill(self):
+        response, body = self.get(self.server.url_path, headers={"Range": "bytes=100-199"})
+        self.assertEqual(response.status, 206)
+        self.assertEqual(response.getheader("Content-Range"),
+                         "bytes 100-199/%d" % self.silence.size)
+        self.assertEqual(response.getheader("Content-Length"), "100")
+        self.assertEqual(body, stub.SILENCE_BYTE * 100)
+
+    def test_a_range_across_the_header_boundary_is_header_then_fill(self):
+        response, body = self.get(self.server.url_path, headers={"Range": "bytes=40-47"})
+        self.assertEqual(response.status, 206)
+        self.assertEqual(response.getheader("Content-Range"),
+                         "bytes 40-47/%d" % self.silence.size)
+        self.assertEqual(body, self.body[40:48])
+
+    def test_a_range_after_the_end_is_unsatisfiable(self):
+        response, body = self.get(self.server.url_path,
+                                  headers={"Range": "bytes=%d-" % self.silence.size})
+        self.assertEqual(response.status, 416)
+        self.assertEqual(response.getheader("Content-Range"),
+                         "bytes */%d" % self.silence.size)
+        self.assertEqual(response.getheader("Content-Length"), "0")
+        self.assertEqual(body, b"")
+
+    def test_an_explicit_content_type_overrides_the_source(self):
+        server = MediaServer(self.silence, "127.0.0.1", content_type="audio/x-wav")
+        self.addCleanup(server.stop)
+        self.assertEqual(server.content_type, "audio/x-wav")
+        self.assertEqual(server.source.content_type, "audio/wav")
 
 
 if __name__ == "__main__":

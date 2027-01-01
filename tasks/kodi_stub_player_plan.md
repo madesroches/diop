@@ -350,6 +350,10 @@ Cast reader thread on a request:
   `art` key, so `_cast_current` passes only the playing item's `path`, its possibly-`None` title and
   its duration to `_start_stub`; the `tests/test_default.py` expectation that
   `kodi.listitem_target()`'s art reaches `setArt` stays.
+- Implementation: `_cast` returns the `/cast` reply without touching the listitem, and its caller
+  (`main()`'s `mode=cast` branch and `_cast_current`) invokes `_start_stub`, so the `art` dict is
+  parsed once in `main()` and passed straight to `_start_stub` instead of travelling through
+  `_cast`.
 
 ## Documentation
 

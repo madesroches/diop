@@ -41,16 +41,19 @@ def subtitle(index, codec_name):
 class FakeProbe:
     """Stands in for probe_streams: returns scripted ffprobe JSON or raises."""
 
-    def __init__(self, streams=None, error=None):
+    def __init__(self, streams=None, error=None, fmt=None):
         self.streams = list(streams or [])
         self.error = error
+        self.fmt = dict(fmt or {})
         self.calls = []
 
     def __call__(self, path, ffmpeg=None):
         self.calls.append((path, ffmpeg))
         if self.error is not None:
             raise self.error
-        return {"format": {"filename": path}, "streams": list(self.streams)}
+        report = {"filename": path}
+        report.update(self.fmt)
+        return {"format": report, "streams": list(self.streams)}
 
 
 class FakeCompleted:
@@ -133,8 +136,9 @@ class FakePopen:
         return self.process
 
 
-def remux_plan(path="/fake-library/film.mkv", video_track=(0, "h264"), audio_track=(1, "ac3")):
-    return Plan(format.REMUX, path, "video/mp4", None, video_track, audio_track)
+def remux_plan(path="/fake-library/film.mkv", video_track=(0, "h264"), audio_track=(1, "ac3"),
+               duration=None):
+    return Plan(format.REMUX, path, "video/mp4", None, video_track, audio_track, duration)
 
 
 class ClassifyTest(unittest.TestCase):
@@ -284,6 +288,69 @@ class ClassifyTest(unittest.TestCase):
         path = os.path.join(LIBRARY, "film.mkv")
         format.classify(path, probe=probe, ffmpeg="/opt/ffmpeg/bin/ffmpeg")
         self.assertEqual(probe.calls, [(path, "/opt/ffmpeg/bin/ffmpeg")])
+
+
+class DurationTest(unittest.TestCase):
+    def test_duration_comes_from_the_format(self):
+        info = {"format": {"duration": "3600.500000"}, "streams": [video(0, "h264")]}
+        self.assertEqual(format._duration(info), 3600.5)
+        self.assertEqual(format._duration({"format": {"duration": 12}, "streams": []}), 12.0)
+
+    def test_duration_falls_back_to_the_first_stream(self):
+        info = {"format": {"filename": "film.mkv"},
+                "streams": [{"codec_type": "video", "duration": "20.0"}, audio(1, "aac")]}
+        self.assertEqual(format._duration(info), 20.0)
+        self.assertIsNone(format._duration({"streams": [audio(1, "aac")]}))
+
+    def test_a_missing_non_numeric_or_non_positive_duration_is_none(self):
+        cases = (("missing", {}), ("empty", {"format": {}}), ("not a number", {"format": {"duration": "soon"}}),
+                 ("none", {"format": {"duration": None}}), ("zero", {"format": {"duration": "0"}}),
+                 ("negative", {"format": {"duration": -1}}), ("nan", {"format": {"duration": "nan"}}),
+                 ("infinite", {"format": {"duration": "inf"}}), ("a boolean", {"format": {"duration": True}}),
+                 ("a list", {"format": {"duration": [1]}}))
+        for label, info in cases:
+            with self.subTest(case=label):
+                self.assertIsNone(format._duration(info))
+        for broken in (None, "not a dict", [], 5):
+            with self.subTest(info=broken):
+                self.assertIsNone(format._duration(broken))
+
+    def test_play_and_remux_plans_carry_the_probed_duration(self):
+        probe = FakeProbe([video(0, "h264"), audio(1, "aac")], fmt={"duration": "60.0"})
+        plan = format.classify(os.path.join(LIBRARY, "film.mp4"), probe=probe)
+        self.assertEqual(plan.action, format.PLAY)
+        self.assertEqual(plan.duration, 60.0)
+        probe = FakeProbe([video(0, "h264"), audio(1, "ac3")], fmt={"duration": "120.0"})
+        plan = format.classify(os.path.join(LIBRARY, "film.mkv"), probe=probe)
+        self.assertEqual(plan.action, format.REMUX)
+        self.assertEqual(plan.duration, 120.0)
+
+    def test_a_refused_plan_has_no_duration(self):
+        probe = FakeProbe([video(0, "h264"), audio(1, "dts")], fmt={"duration": "60.0"})
+        plan = format.classify(os.path.join(LIBRARY, "film.mkv"), probe=probe)
+        self.assertEqual(plan.action, format.REFUSE)
+        self.assertIsNone(plan.duration)
+
+    def test_the_probe_failure_play_fallback_has_no_duration(self):
+        error = FormatError("ffprobe timed out after 15.0s on film.mp4")
+        plan = format.classify(os.path.join(LIBRARY, "film.mp4"), probe=FakeProbe(error=error))
+        self.assertEqual(plan.action, format.PLAY)
+        self.assertIsNone(plan.duration)
+
+    def test_prepare_copies_the_plan_duration_into_both_kinds_of_prepared(self):
+        prepared = format.prepare(os.path.join(LIBRARY, "film.mp4"),
+                                  probe=FakeProbe([video(0, "h264"), audio(1, "aac")],
+                                                  fmt={"duration": "60.0"}))
+        self.assertEqual(prepared.duration, 60.0)
+        prepared = format.prepare(os.path.join(LIBRARY, "film.mkv"),
+                                  probe=FakeProbe([video(0, "h264"), audio(1, "ac3")],
+                                                  fmt={"duration": "75.5"}),
+                                  popen=FakePopen())
+        self.addCleanup(shutil.rmtree, prepared.temp_dir, True)
+        self.assertEqual(prepared.duration, 75.5)
+        prepared = format.prepare(os.path.join(LIBRARY, "film.mp4"),
+                                  probe=FakeProbe([video(0, "h264"), audio(1, "aac")]))
+        self.assertIsNone(prepared.duration)
 
 
 class FfprobeExecutableTest(unittest.TestCase):
@@ -529,7 +596,7 @@ class PrepareTest(unittest.TestCase):
         prepared = format.prepare(os.path.join(LIBRARY, "film.mp4"),
                                   probe=FakeProbe([video(0, "h264"), audio(1, "aac")]),
                                   popen=popen)
-        self.assertEqual(prepared, Prepared(os.path.join(LIBRARY, "film.mp4"), "video/mp4", None))
+        self.assertEqual(prepared, Prepared(os.path.join(LIBRARY, "film.mp4"), "video/mp4", None, None))
         self.assertEqual(popen.calls, 0)
         self.assertEqual(self.leftovers(), before)
 

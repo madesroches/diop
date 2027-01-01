@@ -34,8 +34,10 @@ model; the add-on works around them rather than solving them (see Playback).
 - **TV**: Google TV Streamer running the built-in Cast Default Media Receiver. Nothing is
   installed or modified on it.
 - The picture is on the TV only; the library machine does not decode the video (see Control).
-  The proof of concept returns Kodi to the listing after casting instead of resolving a stub
-  stream, so Kodi has no player and no player state yet.
+  After casting, Kodi resolves a silent stub player for the item (`127.0.0.1`, its title, art and
+  duration), so a remote such as Yatse sees it as now playing; a cast whose duration is unknown
+  (no ffprobe and no listitem duration) resolves nothing and leaves Kodi in the listing, as
+  before.
 
 ## Target and toolchain
 
@@ -70,10 +72,11 @@ model; the add-on works around them rather than solving them (see Playback).
   the add-on, bound to the LAN interface on a random port, Range support, serving only the file
   being cast. No loopback on the TV, no relay of bytes through Kodi.
 - Cast session: Default Media Receiver (`CC1AD845`); `LOAD` with `contentId` = the LAN URL,
-  then `PLAY` / `PAUSE` / `SEEK` / `STOP` on the media transport. The proof of concept sends only
-  `LOAD` and `STOP`; the transport commands come with the player-state work. `LOAD` carries the
-  resume offset in `currentTime` (0 unless the caller asked for one: `mode=cast`'s `start_time` or
-  `mode=cast-current`, which reads Kodi's `Player.GetProperties` position), with no `SEEK` after it.
+  then `PLAY` / `PAUSE` / `SEEK` / `STOP` on the media transport. The add-on sends `LOAD`,
+  `STOP` and — mirrored from the stub player — media `PLAY` and `PAUSE`; `SEEK` is not mirrored
+  yet. `LOAD` carries the resume offset in `currentTime` (0 unless the caller asked for one:
+  `mode=cast`'s `start_time` or `mode=cast-current`, which reads Kodi's `Player.GetProperties`
+  position), with no `SEEK` after it.
 - Format reality: the receiver's documented containers are MP4, WebM and MP2T, audio
   AAC/MP3/Opus/Vorbis/FLAC/WAV (AC-3/E-AC-3 only as passthrough), and the Streamer decodes
   H.264, HEVC Main/Main10, VP9 and AV1 up to 4K60. No MKV, no DTS. Kodi libraries are mostly MKV
@@ -116,13 +119,25 @@ model; the add-on works around them rather than solving them (see Playback).
 
 - Yatse drives Kodi over JSON-RPC and must not need to know about diop.
 - Kodi's player must be active with the real duration for the scrubber and transport buttons to
-  work. The add-on resolves a silent, seekable stub stream with the item's title/art/duration
-  (served by the same add-on HTTP server); it then mirrors Kodi's player state to the Cast
-  session (play/pause/seek/stop) and corrects drift, and mirrors Cast-side pause/resume/seek back
-  to Kodi. Deferred: the proof of concept calls `setResolvedUrl(handle, False, ...)` after casting
-  — only when Kodi supplied a real handle (`handle >= 0`; `RunPlugin` and `Player.Open` pass none)
-  — and keeps no player. The UPnP renderer bridge below is the other way to give Kodi a
-  player (JSON-RPC state works, on-screen OSD/scrubber does not).
+  work. The add-on therefore resolves a silent, seekable stub stream: an 8-bit unsigned mono PCM
+  WAV at 8000 Hz whose `data` chunk size is the item's duration (ffprobe's duration first, the
+  caller's listitem duration second), generated on the fly from a 44-byte header plus `0x80` fill
+  (`resources/lib/stub.py`) and served by a second HTTP server bound to `127.0.0.1` — only Kodi
+  on this machine fetches it, so it is never exposed on the LAN. The plugin hands Kodi a listitem
+  with the item's title, art (`art.<key>` on the cast URL, else `sys.listitem`'s art) and
+  duration, through `xbmcplugin.setResolvedUrl` when Kodi gave a handle and `xbmc.Player().play`
+  when it did not (`RunPlugin`, `Player.Open`). A cast whose duration is unknown gets no stub and
+  behaves as before, logged at `info`.
+- The UPnP renderer bridge below is the other way to give Kodi a player (JSON-RPC state works,
+  on-screen OSD/scrubber does not).
+- What is mirrored today: the cast's `PAUSED` pauses Kodi's stub (`Player.PlayPause`), `PLAYING`
+  after a pause resumes it, and the cast's `IDLE`, `stop()` or a lost connection stops Kodi's
+  player; in the other direction Kodi's stub starting/resuming while the cast is paused sends
+  media `PLAY`, its pausing sends media `PAUSE`, and the stub stopping or ending stops the cast
+  (receiver `STOP`). Every bridge action first checks `Player.GetItem`'s `file` against the stub
+  URL, so an unrelated Kodi playback can never be stopped. **Deferred:** seek mirroring (Kodi's
+  scrubber moves the stub, the TV does not follow) and drift correction between the two clocks;
+  `KodiPlayerBridge` is the seam both would hang off.
 - Rejected: letting Kodi play the real file too. It gives perfect player state for free, but the
   library machine would decode and render the video beside the TV, and the two clocks still drift.
 
@@ -187,9 +202,11 @@ no Play Store declaration.
   optimisation (skip the remux), not a gate.
 - Subtitle sidecars (SRT → WebVTT) are deferred: the receiver would need a second URL served by
   the media server, which serves exactly one file per cast.
-- Stub player: confirm a silent stream keeps Yatse's scrubber and transport happy on Kodi 21, and
-  what the library machine's screen shows during a cast. (With the UPnP renderer bridge there is
-  no on-screen OSD/scrubber at all — the stub stream would be the way to get one.)
+- Stub player: what the live check leaves — does Yatse's now-playing screen show the WAV stub's
+  title, art and scrubber, and if Kodi opens it in its audio player does Yatse's music screen
+  lack the art or the scrubber (the fallback would be a video-bearing stub)? And what does the
+  library machine's screen show during a cast? (With the UPnP renderer bridge there is no
+  on-screen OSD/scrubber at all — the stub stream would be the way to get one.)
 - PGS-only and DTS-only files are refused; transcoding them (to WebVTT / AAC) stays deferred.
 - Remote access: iroh returns later as a second transport, or not at all?
 - More than one TV?

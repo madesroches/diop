@@ -9,6 +9,7 @@ import const
 import format
 import library
 import media_server
+import stub
 from cast import CastClient, CastError
 
 
@@ -20,7 +21,7 @@ class CastSession:
     """Owns one cast: the LAN media server, the Cast connection and the receiver session."""
 
     def __init__(self, library_dir, device_host, bind_host="", log=None, client_factory=CastClient,
-                 ffmpeg=const.DEFAULT_FFMPEG, prepare=None, roots=None):
+                 ffmpeg=const.DEFAULT_FFMPEG, prepare=None, roots=None, kodi_player=None):
         self.library_dir = library_dir
         self._roots = roots or (lambda: [library_dir] if library_dir else [])
         self.device_host = device_host
@@ -29,6 +30,7 @@ class CastSession:
         self._client_factory = client_factory
         self._ffmpeg = ffmpeg or const.DEFAULT_FFMPEG
         self._prepare = prepare or format.prepare
+        self._kodi_player = kodi_player
 
         self._lock = threading.Lock()
         self._resource_lock = threading.Lock()
@@ -36,6 +38,10 @@ class CastSession:
         self._file = None
         self._client = None
         self._media_server = None
+        self._stub_server = None
+        self._stub_url = None
+        self._last_cast_state = None
+        self._mirror_lock = threading.Lock()
         self._temp_dir = None
         self._transport_id = None
         self._session_id = None
@@ -64,8 +70,8 @@ class CastSession:
         with self._lock:
             return {"state": self._state, "file": self._file}
 
-    def start(self, path, title=None, start_time=0.0):
-        """Cast path to the configured device; raise CastError when it fails or is aborted."""
+    def start(self, path, title=None, start_time=0.0, duration=None):
+        """Cast path to the configured device; return the stub info or raise CastError."""
         name = library.display_name(path)
         try:
             resolved = library.resolve_path(self._roots(), path)
@@ -80,7 +86,7 @@ class CastSession:
                                                 if start_time > 0 else ""))
         self._set_state(const.STATE_CONNECTING)
         try:
-            self._run_start(resolved, name, title, start_time)
+            result = self._run_start(resolved, name, title, start_time, duration)
         except CastError as error:
             self._handle_start_failure(str(error))
             raise
@@ -88,8 +94,9 @@ class CastSession:
             message = "%s: %s" % (type(error).__name__, error)
             self._handle_start_failure(message)
             raise CastError(message)
+        return result
 
-    def _run_start(self, path, name, title, start_time):
+    def _run_start(self, path, name, title, start_time, duration):
         try:
             prepared = self._prepare(path, ffmpeg=self._ffmpeg, log=self._log_fn,
                                      should_abort=self._abort_event.is_set)
@@ -107,6 +114,23 @@ class CastSession:
         server.start()
         content_id = "http://%s:%d%s" % (lan_ip, server.port, server.url_path)
         self._log("diop: serving %s at %s" % (name, content_id))
+
+        # The stub's duration comes from ffprobe first, the caller's listitem second: without
+        # either the cast keeps no Kodi player.
+        stub_duration = prepared.duration if prepared.duration is not None else duration
+        if stub_duration is not None:
+            stub_server = media_server.MediaServer(stub.SilenceStub(stub_duration, log=self._log_fn),
+                                                   "127.0.0.1", log=self._log_fn)
+            with self._resource_lock:
+                self._stub_server = stub_server
+            stub_server.start()
+            stub_url = "http://127.0.0.1:%d%s" % (stub_server.port, stub_server.url_path)
+            with self._lock:
+                self._stub_url = stub_url
+            self._log("diop: serving the stub for %s at %s (%.1fs)" % (name, stub_url, stub_duration))
+        else:
+            stub_duration = None
+            self._log("diop: no stub player for %s: its duration is unknown" % name)
 
         self._check_abort()
         client = self._client_factory(self.device_host, on_status=self._on_status,
@@ -164,6 +188,7 @@ class CastSession:
         self._media_session_id = media_session_id
         self._log("diop: cast loaded mediaSessionId=%s" % media_session_id)
         self._check_abort()
+        return {"stub_url": self._stub_url, "duration": stub_duration}
 
     def _handle_start_failure(self, message):
         if self._abort_event.is_set():
@@ -247,6 +272,7 @@ class CastSession:
     def _do_teardown(self, final_state, reason, send_receiver_stop):
         try:
             self._log("diop: teardown (%s)" % reason, "debug")
+            self._stop_kodi_stub()
             if send_receiver_stop:
                 self._send_receiver_stop()
         finally:
@@ -254,6 +280,21 @@ class CastSession:
             self._log_timing()
             self._set_state(final_state)
             self._teardown_done.set()
+
+    def _stop_kodi_stub(self):
+        """Stop Kodi's stub player, if there is one, and forget its URL so late events are ignored."""
+        with self._lock:
+            stub_url, self._stub_url = self._stub_url, None
+        if stub_url is None:
+            return
+        player = self._kodi_player
+        stop = getattr(player, "stop", None) if player is not None else None
+        if stop is None:
+            return
+        try:
+            stop(stub_url)
+        except Exception as error:
+            self._log("diop: kodi stop failed: %s" % error, "warning")
 
     def _send_receiver_stop(self):
         client = self._client
@@ -269,6 +310,7 @@ class CastSession:
     def _close_resources(self):
         with self._resource_lock:
             server, self._media_server = self._media_server, None
+            stub_server, self._stub_server = self._stub_server, None
             client, self._client = self._client, None
             temp_dir, self._temp_dir = self._temp_dir, None
         if server is not None:
@@ -276,6 +318,11 @@ class CastSession:
                 server.stop()
             except Exception as error:
                 self._log("diop: media server stop failed: %s" % error, "debug")
+        if stub_server is not None:
+            try:
+                stub_server.stop()
+            except Exception as error:
+                self._log("diop: stub server stop failed: %s" % error, "debug")
         if client is not None:
             try:
                 client.close()
@@ -364,8 +411,79 @@ class CastSession:
             self._set_state(const.STATE_BUFFERING)
         elif player_state == "PAUSED":
             self._set_state(const.STATE_PAUSED)
+        self._mirror_cast_state(player_state)
         if current_time > 0:
             self._record_progress()
+
+    # Kodi mirror ---------------------------------------------------------------
+
+    def _mirror_cast_state(self, player_state):
+        """Mirror a Cast pause or resume onto Kodi's stub player."""
+        previous, self._last_cast_state = self._last_cast_state, player_state
+        with self._lock:
+            stub_url = self._stub_url
+        if stub_url is None:
+            return
+        if player_state == "PAUSED" and previous != "PAUSED":
+            self._run_kodi_command("pause", stub_url)
+        elif player_state == "PLAYING" and previous == "PAUSED":
+            self._run_kodi_command("resume", stub_url)
+
+    def _run_kodi_command(self, kind, stub_url):
+        """Call one kodi_player method off the reader thread, under the mirror lock."""
+        player = self._kodi_player
+        method = getattr(player, kind, None) if player is not None else None
+        if method is None:
+            return
+
+        def run():
+            with self._mirror_lock:
+                try:
+                    method(stub_url)
+                except Exception as error:
+                    self._log("diop: kodi %s failed: %s" % (kind, error), "warning")
+
+        threading.Thread(target=run, name="diop-kodi-ctl", daemon=True).start()
+
+    def kodi_event(self, kind, url):
+        """Mirror a Kodi player event about the stub onto the Cast session."""
+        with self._lock:
+            stub_url = self._stub_url
+            state = self._state
+        if stub_url is None or url != stub_url or self._teardown_started:
+            return
+        if kind in ("stopped", "ended"):
+            if state in (const.STATE_IDLE, const.STATE_STOPPING, const.STATE_FAILED):
+                return
+            self._log("diop: stub %s, stopping the cast" % kind)
+            self._set_state(const.STATE_STOPPING)
+            self._teardown_async(const.STATE_IDLE, "stub %s" % kind, send_receiver_stop=True)
+            return
+        if kind in ("started", "resumed"):
+            if self._last_cast_state == "PAUSED":
+                self._send_media_command("PLAY")
+        elif kind == "paused":
+            if self._last_cast_state != "PAUSED":
+                self._send_media_command("PAUSE")
+
+    def _send_media_command(self, kind):
+        """Send one media transport request off the Kodi thread, under the mirror lock."""
+        client = self._client
+        transport_id = self._transport_id
+        media_session_id = self._media_session_id
+        if client is None or not transport_id or media_session_id is None:
+            return
+
+        def send():
+            with self._mirror_lock:
+                try:
+                    client.request(transport_id, const.NS_MEDIA,
+                                   {"type": kind, "mediaSessionId": media_session_id},
+                                   const.MEDIA_COMMAND_TIMEOUT)
+                except Exception as error:
+                    self._log("diop: media %s failed: %s" % (kind, error), "warning")
+
+        threading.Thread(target=send, name="diop-cast-ctl", daemon=True).start()
 
     # Timing -------------------------------------------------------------------
 
@@ -414,7 +532,7 @@ class SessionManager:
     """Holds the single active cast session."""
 
     def __init__(self, library_dir, device_host, bind_host="", log=None, client_factory=CastClient,
-                 ffmpeg=const.DEFAULT_FFMPEG, prepare=None, roots=None):
+                 ffmpeg=const.DEFAULT_FFMPEG, prepare=None, roots=None, kodi_player=None):
         self.library_dir = library_dir
         self.device_host = device_host
         self.bind_host = bind_host
@@ -423,11 +541,12 @@ class SessionManager:
         self._ffmpeg = ffmpeg
         self._prepare = prepare
         self._roots = roots
+        self._kodi_player = kodi_player
         self._lock = threading.Lock()
         self._cast_lock = threading.Lock()
         self._active = None
 
-    def cast(self, path, title=None, start_time=0.0):
+    def cast(self, path, title=None, start_time=0.0, duration=None):
         """Start a cast of path at start_time, stopping the active one first."""
         name = library.display_name(path)
         with self._cast_lock:
@@ -435,7 +554,8 @@ class SessionManager:
                 previous = self._active
             session = CastSession(self.library_dir, self.device_host, bind_host=self.bind_host,
                                   log=self._log_fn, client_factory=self._client_factory,
-                                  ffmpeg=self._ffmpeg, prepare=self._prepare, roots=self._roots)
+                                  ffmpeg=self._ffmpeg, prepare=self._prepare, roots=self._roots,
+                                  kodi_player=self._kodi_player)
             with self._lock:
                 self._active = session
             if previous is not None:
@@ -444,14 +564,23 @@ class SessionManager:
                 except Exception as error:
                     self._log_fn("diop: stopping the previous cast failed: %s" % error, "warning")
             try:
-                session.start(path, title=title, start_time=start_time)
+                result = session.start(path, title=title, start_time=start_time, duration=duration)
             except Exception as error:
                 with self._lock:
                     if self._active is session:
                         self._active = None
                 self._log_fn("diop: cast of %s failed: %s" % (name, error), "error")
                 return {"ok": False, "error": str(error)}
-            return {"ok": True}
+            result = result if isinstance(result, dict) else {}
+            return {"ok": True, "stub_url": result.get("stub_url"),
+                    "duration": result.get("duration")}
+
+    def kodi_event(self, kind, url):
+        """Forward a Kodi player event to the active cast session."""
+        with self._lock:
+            session = self._active
+        if session is not None:
+            session.kodi_event(kind, url)
 
     def stop(self):
         """Stop the active cast, if any; return {"ok": bool, "error"?: str}."""

@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import threading
 
 import xbmc
 import xbmcaddon
@@ -10,6 +11,9 @@ import xbmcgui
 import xbmcvfs
 
 import const
+
+# The art types Kodi's listitem can carry and the cast URL forwards as art.<key>.
+ART_KEYS = ("thumb", "poster", "fanart", "banner", "clearlogo")
 
 _LOG_LEVELS = {
     "debug": xbmc.LOGDEBUG,
@@ -112,8 +116,22 @@ def cast_roots(library_dir):
     return roots
 
 
+def _listitem_art(item):
+    """Return the listitem's art for ART_KEYS as {key: path}, or None when it has none."""
+    art = {}
+    for key in ART_KEYS:
+        try:
+            # Kodi's getArt takes one key and returns one string.
+            value = item.getArt(key)
+        except Exception:
+            continue
+        if isinstance(value, str) and value:
+            art[key] = value
+    return art or None
+
+
 def listitem_target():
-    """Return {"path", "title"} for the listitem the context menu was opened on, or None."""
+    """Return {"path", "title", "art", "duration"} for the listitem the menu opened on, or None."""
     item = getattr(sys, "listitem", None)
     if item is None:
         return None
@@ -122,18 +140,29 @@ def listitem_target():
     except Exception:
         path = None
     title = None
+    duration = None
     try:
         info_tag = item.getVideoInfoTag()
-        if info_tag is not None:
-            title = info_tag.getTitle()
     except Exception:
-        title = None
+        info_tag = None
+    if info_tag is not None:
+        try:
+            title = info_tag.getTitle()
+        except Exception:
+            title = None
+        try:
+            value = info_tag.getDuration()
+        except Exception:
+            value = None
+        if not isinstance(value, bool) and isinstance(value, (int, float)) and value > 0:
+            duration = value
     if not title:
         try:
             title = item.getLabel()
         except Exception:
             title = None
-    return {"path": path, "title": title or None}
+    return {"path": path, "title": title or None, "art": _listitem_art(item),
+            "duration": duration}
 
 
 def _time_seconds(time_info):
@@ -152,7 +181,7 @@ def _time_seconds(time_info):
 
 
 def playing_target():
-    """Return {"player_id", "path", "title", "start_time"} of what Kodi is playing, or None."""
+    """Return {"player_id", "path", "title", "start_time", "duration"} of what Kodi plays, or None."""
     players = _jsonrpc("Player.GetActivePlayers")
     if not isinstance(players, list) or not players:
         return None
@@ -164,13 +193,17 @@ def playing_target():
     item = item.get("item") if isinstance(item, dict) else None
     if not isinstance(item, dict):
         item = {}
-    properties = _jsonrpc("Player.GetProperties", {"playerid": player_id, "properties": ["time"]})
-    time_info = properties.get("time") if isinstance(properties, dict) else None
+    properties = _jsonrpc("Player.GetProperties",
+                          {"playerid": player_id, "properties": ["time", "totaltime"]})
+    if not isinstance(properties, dict):
+        properties = {}
+    total = _time_seconds(properties.get("totaltime"))
     return {
         "player_id": player_id,
         "path": item.get("file"),
         "title": item.get("title") or item.get("label") or None,
-        "start_time": _time_seconds(time_info),
+        "start_time": _time_seconds(properties.get("time")),
+        "duration": total if total > 0 else None,
     }
 
 
@@ -179,6 +212,116 @@ def stop_player(player_id):
     return _jsonrpc("Player.Stop", {"playerid": player_id})
 
 
+def play_item(url, listitem):
+    """Start playback of url with the given listitem (the paths Kodi gave no handle to)."""
+    xbmc.Player().play(url, listitem)
+
+
 def run_plugin(url):
     """Run a plugin:// URL through Kodi's builtin dispatcher."""
     xbmc.executebuiltin("RunPlugin(%s)" % url)
+
+
+def _no_log(message, level="info"):
+    pass
+
+
+class KodiPlayerBridge(xbmc.Player):
+    """Kodi's player callbacks as a bridge for the Cast session: pause/resume/stop the stub."""
+
+    def __init__(self, log=None):
+        # Kodi only delivers the player callbacks to an instance whose base __init__ ran.
+        xbmc.Player.__init__(self)
+        self._log_fn = log or _no_log
+        self._handler = None
+        self._file = None
+        self._lock = threading.Lock()
+
+    def _log(self, message, level="info"):
+        self._log_fn(message, level)
+
+    def set_handler(self, callback):
+        """Set the callable(kind, url) that receives this player's events."""
+        self._handler = callback
+
+    def _active_player_id(self):
+        players = _jsonrpc("Player.GetActivePlayers")
+        if not isinstance(players, list) or not players:
+            return None
+        first = players[0] if isinstance(players[0], dict) else {}
+        return first.get("playerid")
+
+    def _active_file(self, player_id):
+        result = _jsonrpc("Player.GetItem", {"playerid": player_id, "properties": ["file"]})
+        item = result.get("item") if isinstance(result, dict) else None
+        file = item.get("file") if isinstance(item, dict) else None
+        return file if isinstance(file, str) and file else None
+
+    def _stub_player_id(self, url):
+        """Return the active player's id when it holds url, else None."""
+        player_id = self._active_player_id()
+        if player_id is None:
+            self._log("diop: kodi has no active player for the stub", "debug")
+            return None
+        file = self._active_file(player_id)
+        if file != url:
+            self._log("diop: kodi player %s is not playing the stub: %r" % (player_id, file), "debug")
+            return None
+        return player_id
+
+    def pause(self, url):
+        """Pause Kodi's player when it is playing url."""
+        self._play_pause(url, False)
+
+    def resume(self, url):
+        """Resume Kodi's player when it is playing url."""
+        self._play_pause(url, True)
+
+    def stop(self, url):
+        """Stop Kodi's player when it is playing url."""
+        player_id = self._stub_player_id(url)
+        if player_id is None:
+            return
+        _jsonrpc("Player.Stop", {"playerid": player_id})
+
+    def _play_pause(self, url, play):
+        player_id = self._stub_player_id(url)
+        if player_id is None:
+            return
+        _jsonrpc("Player.PlayPause", {"playerid": player_id, "play": play})
+
+    def onPlayBackStarted(self):
+        file = None
+        player_id = self._active_player_id()
+        if player_id is not None:
+            file = self._active_file(player_id)
+        with self._lock:
+            self._file = file
+
+    def onAVStarted(self):
+        self._deliver("started")
+
+    def onPlayBackPaused(self):
+        self._deliver("paused")
+
+    def onPlayBackResumed(self):
+        self._deliver("resumed")
+
+    def onPlayBackStopped(self):
+        self._deliver("stopped", clear=True)
+
+    def onPlayBackEnded(self):
+        self._deliver("ended", clear=True)
+
+    def _deliver(self, kind, clear=False):
+        with self._lock:
+            file = self._file
+            if clear:
+                self._file = None
+        handler = self._handler
+        if handler is None or not file:
+            return
+        try:
+            handler(kind, file)
+        except Exception as error:
+            self._log("diop: kodi player %s handler failed: %s" % (kind, error), "warning")

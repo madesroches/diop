@@ -12,7 +12,10 @@ JSON-RPC `Player.Open` can drive; `mode=cast-current` casts what Kodi is playing
 MP4-family (MP4/M4V/MOV), WebM and MP2T files are cast as-is, MKV files are remuxed to MP4 with
 ffmpeg on the library machine, and files the receiver cannot play (DTS-only audio, an MKV whose
 subtitles are only PGS/VobSub/ASS, other video codecs) are refused with a message naming the codec.
-No discovery, no player state yet.
+While a cast runs Kodi keeps a silent stub player for the item — its title, art and duration — so
+a remote such as Yatse sees it as now playing, and pause/resume/stop mirror between Kodi and the
+cast; seeking is not mirrored yet. A cast whose duration is unknown (no `ffprobe` and no listitem
+duration) has no Kodi player. No discovery yet.
 The design lives in [docs/design.md](docs/design.md); the Cast protocol facts and the open
 experiments are in [docs/cast-notes.md](docs/cast-notes.md).
 
@@ -78,12 +81,14 @@ subtitles are never transcoded.
 ## Triggers
 
 One cast action — `plugin://plugin.video.diop/?mode=cast&path=<path>` (`path` is the absolute local
-file path, plus an optional `title` and `start_time` in seconds) — is the seam every caller uses:
+file path, plus an optional `title`, a `duration` in seconds, `start_time` in seconds and any
+`art.<key>` entries such as `art.poster`) — is the seam every caller uses:
 
 - **The add-on's listing** sends that URL for each item's resolved path; "Stop casting" stays
   `?mode=stop`.
 - **The context menu** shows "Play on the living-room TV" on video file items: `context.py` reads
-  the selected item's path and title and runs the same plugin URL through `RunPlugin`.
+  the selected item's path, title, duration and art and runs the same plugin URL through
+  `RunPlugin`.
 - **A keymap, a Yatse custom command or JSON-RPC `Player.Open`** passes the URL itself.
 
 `mode=cast-current` casts what Kodi is playing at its position and then stops Kodi's player, so
@@ -133,13 +138,15 @@ without a tag only runs the tests and the build, so an untagged version is never
 A Kodi video add-on on the machine that holds the library. It serves the video over the home LAN
 and casts it to the Google TV Streamer's built-in receiver, so the TV plays it directly: no
 account, no cloud, no server in the middle. The goal is that Yatse and Kodi's own remote keep
-working as if the video were playing locally; the proof of concept does not deliver that yet — it
-casts and returns to the listing, with no Kodi player and therefore no player state to mirror.
+working as if the video were playing locally: Kodi plays a silent stub of the item's real duration
+(local to the library machine, never the video itself), so a remote sees a player with its title,
+art and scrubber, and pause/resume/stop mirror between Kodi and the cast. Seeking is not mirrored
+yet, and a cast whose duration is unknown keeps no Kodi player.
 
 ## Follow-up work
 
-- Silent, seekable stub stream in Kodi, so a remote (Yatse) sees a player and the scrubber works.
-- Player-state mirroring: Kodi play/pause/seek/stop to the Cast session, and Cast-side changes back.
+- Player-state mirroring: seek (Kodi's scrubber → the Cast session and back) and drift
+  correction between the stub and the TV.
 - Transport controls (play/pause/seek) in the add-on's own listing.
 - Discovery of the device (mDNS), subtitles, more than one TV.
 

@@ -19,6 +19,8 @@ def install():
     xbmc.builtins = []
     xbmc.jsonrpc_requests = []
     xbmc.replies = {}
+    xbmc.played = []
+    xbmc.players = []
 
     def log(message, level=1):
         xbmc.logs.append((message, level))
@@ -34,6 +36,16 @@ def install():
     xbmc.log = log
     xbmc.executebuiltin = executebuiltin
     xbmc.executeJSONRPC = executeJSONRPC
+
+    class Player:
+        def __init__(self):
+            self.base_initialized = True
+            xbmc.players.append(self)
+
+        def play(self, url, listitem=None, **kwargs):
+            xbmc.played.append((url, listitem))
+
+    xbmc.Player = Player
 
     xbmcaddon = sys.modules.setdefault("xbmcaddon", types.ModuleType("xbmcaddon"))
     xbmcaddon.settings = {}
@@ -54,9 +66,48 @@ def install():
         def notification(self, heading, message, time=5000, **kwargs):
             xbmcgui.notifications.append((heading, message))
 
+    class InfoTag:
+        def __init__(self):
+            self.title = None
+            self.duration = None
+
+        def setTitle(self, title):
+            self.title = title
+
+        def setDuration(self, duration):
+            self.duration = duration
+
+        def getTitle(self):
+            return self.title
+
+        def getDuration(self):
+            return self.duration
+
     class ListItem:
         def __init__(self, label="", **kwargs):
             self.label = label
+            self.path = None
+            self.mime = None
+            self.art = {}
+            self.art_calls = []
+            self.info_tag = InfoTag()
+
+        def setPath(self, path):
+            self.path = path
+
+        def setMimeType(self, mime):
+            self.mime = mime
+
+        def getVideoInfoTag(self):
+            return self.info_tag
+
+        def setArt(self, art):
+            self.art_calls.append(dict(art))
+            self.art = dict(art)
+
+        def getArt(self, key):
+            # Kodi's getArt takes one key and returns one string; a no-arg call raises.
+            return self.art.get(key, "")
 
     xbmcgui.Dialog = Dialog
     xbmcgui.ListItem = ListItem
@@ -64,6 +115,7 @@ def install():
     xbmcplugin = sys.modules.setdefault("xbmcplugin", types.ModuleType("xbmcplugin"))
     xbmcplugin.directory_items = []
     xbmcplugin.resolved = []
+    xbmcplugin.resolved_items = []
     xbmcplugin.ended = []
 
     class Plugin:
@@ -75,6 +127,7 @@ def install():
 
         def setResolvedUrl(self, handle, succeeded, listitem):
             xbmcplugin.resolved.append((handle, succeeded))
+            xbmcplugin.resolved_items.append(listitem)
 
     plugin = Plugin()
     xbmcplugin.addDirectoryItem = plugin.addDirectoryItem

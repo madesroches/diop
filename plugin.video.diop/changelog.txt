@@ -1,6 +1,15 @@
 v0.3.2
-- Version bump only: no user-visible change (the UPnP renderer spike #24 is recorded in
-  the notes).
+- Kodi keeps a silent stub player while a cast runs: the service serves a synthetic silent WAV
+  from `127.0.0.1` whose duration is the item's (ffprobe's duration first, the listitem's
+  second), and the plugin resolves (or plays) a listitem pointing at it with the item's title,
+  art and duration, so a remote such as Yatse sees it as now playing.
+- Pause, resume and stop mirror between Kodi's stub player and the Cast session: the session
+  sends media `PLAY`/`PAUSE` and stops the cast when the stub ends.
+- A cast whose duration is unknown (no ffprobe and no listitem duration) gets no stub and behaves
+  as before, logged at `info`.
+- `/cast` takes an optional `duration`, and the cast URL also carries `duration` and `art.<key>`
+  parameters; `mode=cast-current` passes the playing item's duration and title.
+- The UPnP renderer spike (#24) is recorded in the notes; no user-visible change from it.
 v0.3.1
 - Version bump only: no user-visible change.
 v0.3.0

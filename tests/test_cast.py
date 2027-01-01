@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 
 import const
 import proto
-from cast import CastClient, CastError, frame_message
+from cast import EXPECTED_REPLIES, CastClient, CastError, frame_message
 
 
 def wait_for(predicate, timeout=2.0):
@@ -303,6 +303,57 @@ class CastClientTest(unittest.TestCase):
         client = CastClient("127.0.0.1", port=1)
         with self.assertRaises(CastError):
             client.connect()
+
+    def test_play_and_pause_expect_a_media_status_reply(self):
+        for kind in ("PLAY", "PAUSE"):
+            with self.subTest(kind=kind):
+                self.assertEqual(EXPECTED_REPLIES[(const.NS_MEDIA, kind)], ("MEDIA_STATUS",))
+
+    def test_play_and_pause_accept_the_matching_media_status_reply(self):
+        for kind in ("PLAY", "PAUSE"):
+            with self.subTest(kind=kind):
+                client, sock, statuses, _, _ = self.make_client()
+
+                def responder():
+                    if not sock.wait_for_payloads(1, 2.0):
+                        return
+                    payload = sock.payloads()[0]
+                    sock.feed(inbound({"type": "MEDIA_STATUS", "requestId": payload["requestId"],
+                                       "status": [{"mediaSessionId": 7, "playerState": "PAUSED"}]}))
+
+                thread = threading.Thread(target=responder)
+                thread.start()
+                reply = client.request("transport-1", const.NS_MEDIA,
+                                       {"type": kind, "mediaSessionId": 7}, 2.0)
+                thread.join(2.0)
+                self.assertEqual(reply["type"], "MEDIA_STATUS")
+                self.assertEqual(sock.payloads()[0]["mediaSessionId"], 7)
+
+    def test_play_and_pause_a_wrong_reply_type_raise_a_cast_error_naming_the_type(self):
+        for kind, reply in (("PLAY", {"type": "PLAY_ERROR", "reason": "INVALID_PARAMS"}),
+                            ("PAUSE", {"type": "PAUSE_ERROR"}),
+                            ("PAUSE", {"type": "RECEIVER_STATUS", "status": {}})):
+            with self.subTest(kind=kind, reply=reply["type"]):
+                client, sock, _, _, _ = self.make_client()
+
+                def responder():
+                    if not sock.wait_for_payloads(1, 2.0):
+                        return
+                    payload = sock.payloads()[0]
+                    bad = dict(reply)
+                    bad["requestId"] = payload["requestId"]
+                    sock.feed(inbound(bad))
+
+                thread = threading.Thread(target=responder)
+                thread.start()
+                with self.assertRaises(CastError) as context:
+                    client.request("transport-1", const.NS_MEDIA,
+                                   {"type": kind, "mediaSessionId": 7}, 2.0)
+                thread.join(2.0)
+                self.assertIn(kind, str(context.exception))
+                self.assertTrue(reply["type"] in str(context.exception)
+                                or reply.get("reason") in str(context.exception),
+                                str(context.exception))
 
 
 if __name__ == "__main__":
