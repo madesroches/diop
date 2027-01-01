@@ -1,0 +1,75 @@
+"""Constants shared by the diop add-on modules."""
+
+import os
+
+ADDON_ID = "plugin.video.diop"
+ADDON_NAME = "Diop"
+USER_AGENT = "diop/0.1"
+
+# Cast v2 identifiers and namespaces.
+SENDER_ID = "sender-0"
+RECEIVER_ID = "receiver-0"
+NS_CONNECTION = "urn:x-cast:com.google.cast.tp.connection"
+NS_HEARTBEAT = "urn:x-cast:com.google.cast.tp.heartbeat"
+NS_RECEIVER = "urn:x-cast:com.google.cast.receiver"
+NS_MEDIA = "urn:x-cast:com.google.cast.media"
+
+DEFAULT_MEDIA_RECEIVER = "CC1AD845"
+DEFAULT_CAST_PORT = 8009
+
+# Timings, in seconds.
+HEARTBEAT_INTERVAL = 5.0
+HEARTBEAT_TIMEOUT = 15.0
+CONNECT_TIMEOUT = 5.0
+RECEIVER_STATUS_TIMEOUT = 10.0
+MEDIA_STATUS_TIMEOUT = 15.0
+STOP_TIMEOUT = 5.0
+RECEIVER_STOP_TIMEOUT = 3.0
+CAST_REQUEST_TIMEOUT = 60.0
+STOP_REQUEST_TIMEOUT = 10.0
+
+# Settings defaults.
+DEFAULT_DEVICE_HOST = "192.168.2.157"
+DEFAULT_DEVICE_NAME = "Salle de séjour"
+
+# Extensions the Default Media Receiver documents, plus .mov (an MP4-family guess).
+MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".ts": "video/mp2t",
+    ".mov": "video/quicktime",
+}
+DEFAULT_CONTENT_TYPE = "application/octet-stream"
+
+# Session states.
+STATE_IDLE = "idle"
+STATE_CONNECTING = "connecting"
+STATE_LAUNCHING = "launching"
+STATE_LOADING = "loading"
+STATE_PLAYING = "playing"
+STATE_BUFFERING = "buffering"
+STATE_PAUSED = "paused"
+STATE_STOPPING = "stopping"
+STATE_FAILED = "failed"
+
+# CONNECT payloads sent to receiver-0 and to the app transport.
+CONNECT_PAYLOAD = {
+    "type": "CONNECT",
+    "origin": {},
+    "userAgent": USER_AGENT,
+    "senderInfo": {
+        "sdkType": 2,
+        "version": "15.605.1",
+        "browserVersion": "44.0.2403.130",
+        "platform": 4,
+        "connectionType": 1,
+    },
+}
+BARE_CONNECT_PAYLOAD = {"type": "CONNECT"}
+
+
+def content_type_for(name):
+    """Return the MIME type for a file name, or the octet-stream default."""
+    extension = os.path.splitext(name)[1].lower()
+    return MIME_TYPES.get(extension, DEFAULT_CONTENT_TYPE)

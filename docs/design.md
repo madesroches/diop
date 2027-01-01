@@ -23,17 +23,26 @@ model; the add-on works around them rather than solving them (see Playback).
 
 - **Kodi add-on** (`plugin.video.diop`), Python 3, on the library machine. It is the whole app:
   it serves the media over LAN HTTP, drives the receiver over Cast v2, and keeps Kodi's player
-  state so a remote (Yatse) works.
+  state so a remote (Yatse) works. One add-on with two entry points: the plugin source
+  (`default.py`) for the listing and the play/stop actions, and a service (`service.py`, started
+  at Kodi startup) that owns the media HTTP server and the Cast session. They talk over a
+  loopback-only HTTP control server (`127.0.0.1:0`) whose port the service publishes in
+  `addon_data/plugin.video.diop/control.json`: `/cast` blocks until the receiver acknowledges
+  `LOAD` (or fails), so Kodi can tell the user whether the cast started.
 - **TV**: Google TV Streamer running the built-in Cast Default Media Receiver. Nothing is
   installed or modified on it.
 - The picture is on the TV only; the library machine does not decode the video (see Control).
+  The proof of concept returns Kodi to the listing after casting instead of resolving a stub
+  stream, so Kodi has no player and no player state yet.
 
 ## Target and toolchain
 
-- Kodi 21+ (Python 3). Add-on id `plugin.video.diop`, extension point
-  `xbmc.python.pluginsource` with `provides video`; a context-menu item ("Play on the living-room
-  TV") on library videos is the primary entry point, with the same action from the add-on's own
-  listing if Kodi does not hand the add-on the library path reliably.
+- Kodi 21+ (Python 3). Add-on id `plugin.video.diop`, extension points
+  `xbmc.python.pluginsource` with `provides video` (library `default.py`) and `xbmc.service`
+  (library `service.py`, `start="startup"`), both `xbmc.python` 3.0.0. A context-menu item ("Play
+  on the living-room TV") on library videos is the primary entry point, with the same action from
+  the add-on's own listing if Kodi does not hand the add-on the library path reliably; the proof of
+  concept implements the listing only.
 - No native code in the add-on; pure Python standard library only. The Cast protocol needs a
   few lines of protobuf wire format for the message envelope and JSON payloads — too small to
   justify vendoring pychromecast with protobuf, zeroconf and casttube into a Kodi add-on.
@@ -54,7 +63,8 @@ model; the add-on works around them rather than solving them (see Playback).
   the add-on, bound to the LAN interface on a random port, Range support, serving only the file
   being cast. No loopback on the TV, no relay of bytes through Kodi.
 - Cast session: Default Media Receiver (`CC1AD845`); `LOAD` with `contentId` = the LAN URL,
-  then `PLAY` / `PAUSE` / `SEEK` / `STOP` on the media transport.
+  then `PLAY` / `PAUSE` / `SEEK` / `STOP` on the media transport. The proof of concept sends only
+  `LOAD` and `STOP`; the transport commands come with the player-state work.
 - Format reality: the receiver's documented containers are MP4, WebM and MP2T, audio
   AAC/MP3/Opus/Vorbis/FLAC/WAV (AC-3/E-AC-3 only as passthrough), and the Streamer decodes
   H.264, HEVC Main/Main10, VP9 and AV1 up to 4K60. No MKV, no DTS. Kodi libraries are mostly MKV
@@ -71,7 +81,8 @@ model; the add-on works around them rather than solving them (see Playback).
   work. The add-on resolves a silent, seekable stub stream with the item's title/art/duration
   (served by the same add-on HTTP server); it then mirrors Kodi's player state to the Cast
   session (play/pause/seek/stop) and corrects drift, and mirrors Cast-side pause/resume/seek back
-  to Kodi.
+  to Kodi. Deferred: the proof of concept calls `setResolvedUrl(handle, False, ...)` after casting
+  and keeps no player.
 - Rejected: letting Kodi play the real file too. It gives perfect player state for free, but the
   library machine would decode and render the video beside the TV, and the two clocks still drift.
 
@@ -107,9 +118,8 @@ no Play Store declaration.
 ## Open questions
 
 - Does the Streamer's media shell play MKV/HEVC directly (test with a real file), or only the
-  documented MP4/WebM/MP2T?
-- Media server: the add-on's own HTTP server, or Kodi's web server `/vfs` (needs `allowsharing`;
-  the way Yatse does it)?
+  documented MP4/WebM/MP2T? `tools/cast_probe.py` runs the experiment (`--content-type`); the
+  add-on's listing hides MKV until it is answered.
 - ffmpeg on the library machine: require it, vendor it, or refuse without it?
 - Stub player: confirm a silent stream keeps Yatse's scrubber and transport happy on Kodi 21, and
   what the library machine's screen shows during a cast.

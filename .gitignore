@@ -20,3 +20,7 @@ local.properties
 # Local
 .env
 .envrc
+
+# Python
+__pycache__/
+*.pyc

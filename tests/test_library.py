@@ -1,0 +1,97 @@
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "plugin.video.diop", "resources", "lib"))
+
+import library
+
+
+class LibraryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="diop-library-")
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self):
+        for root, dirs, files in os.walk(self.tmpdir):
+            for name in dirs + files:
+                try:
+                    os.chmod(os.path.join(root, name), 0o700)
+                except OSError:
+                    pass
+        try:
+            os.chmod(self.tmpdir, 0o700)
+        except OSError:
+            pass
+        shutil.rmtree(self.tmpdir, True)
+
+    def touch(self, name, content=b""):
+        path = os.path.join(self.tmpdir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(content)
+        return path
+
+    def test_extension_filter_and_sort(self):
+        for name in ("b.mp4", "A.MP4", "c.webm", "d.ts", "e.mov", "f.M4V", "z.txt", "y.mkv", "noext"):
+            self.touch(name)
+        self.assertEqual(library.list_videos(self.tmpdir),
+                         sorted(["b.mp4", "A.MP4", "c.webm", "d.ts", "e.mov", "f.M4V"]))
+
+    def test_directories_and_dotfiles_are_skipped(self):
+        self.touch("video.mp4")
+        self.touch(".hidden.mp4")
+        os.mkdir(os.path.join(self.tmpdir, "folder.mp4"))
+        self.touch(os.path.join("nested", "deep.mp4"))
+        self.assertEqual(library.list_videos(self.tmpdir), ["video.mp4"])
+
+    def test_names_with_spaces_and_non_ascii(self):
+        names = ["first video.mp4", "éà ü.webm", "日本語.mp4"]
+        for name in names:
+            self.touch(name)
+        self.assertEqual(library.list_videos(self.tmpdir), sorted(names))
+
+    def test_missing_empty_and_unreadable_dir(self):
+        self.assertEqual(library.list_videos(""), [])
+        self.assertEqual(library.list_videos(os.path.join(self.tmpdir, "absent")), [])
+        self.assertEqual(library.list_videos(None), [])
+        self.assertFalse(library.usable_dir(""))
+        self.assertFalse(library.usable_dir(os.path.join(self.tmpdir, "absent")))
+        self.assertTrue(library.usable_dir(self.tmpdir))
+        if os.geteuid() != 0:
+            locked = os.path.join(self.tmpdir, "locked")
+            os.mkdir(locked)
+            self.touch(os.path.join("locked", "video.mp4"))
+            os.chmod(locked, 0o000)
+            self.assertEqual(library.list_videos(locked), [])
+            self.assertFalse(library.usable_dir(locked))
+
+    def test_resolve_file_accepts_a_plain_name(self):
+        path = self.touch("first video.mp4")
+        self.assertEqual(library.resolve_file(self.tmpdir, "first video.mp4"), path)
+
+    def test_resolve_file_rejects_bad_names(self):
+        self.touch("first video.mp4")
+        os.mkdir(os.path.join(self.tmpdir, "folder"))
+        for name in ("..", ".", "../first video.mp4", "sub/first video.mp4", "sub\\first video.mp4",
+                     "absent.mp4", "folder", ".hidden.mp4", "", None):
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    library.resolve_file(self.tmpdir, name)
+
+    def test_resolve_file_rejects_a_symlink_leaving_the_library(self):
+        outside = tempfile.mkdtemp(prefix="diop-outside-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        target = os.path.join(outside, "video.mp4")
+        with open(target, "wb") as handle:
+            handle.write(b"0123")
+        os.symlink(target, os.path.join(self.tmpdir, "link.mp4"))
+        with self.assertRaises(ValueError):
+            library.resolve_file(self.tmpdir, "link.mp4")
+
+
+if __name__ == "__main__":
+    unittest.main()
