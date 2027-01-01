@@ -38,7 +38,8 @@ placeholder sections the measurements and the two cheap experiments fill in on r
   (the LAN URL), `media.contentType`, `media.streamType: "BUFFERED"`,
   `media.metadata: {"metadataType": 0, "title": ...}`, `autoplay: true`, `currentTime: 0`;
   `STOP` with `mediaSessionId`. Replies and updates are `MEDIA_STATUS` with
-  `status[].mediaSessionId`, `playerState`, `idleReason`, `currentTime`.
+  `status[].mediaSessionId`, `playerState`, `idleReason`, `currentTime`, and for the Default Media
+  Receiver also `extendedStatus`. See "Transient IDLE after LOAD" below.
 
 ## Receiver launch
 
@@ -62,6 +63,29 @@ Measured on the Google TV Streamer (`192.168.2.157`):
 `RECEIVER_STATUS` (which also reached `on_status`), or a `LAUNCH_STATUS` that leaves the receiver
 status event unset until the `RECEIVER_STATUS` arrives.
 
+## Transient IDLE after LOAD
+
+Measured on the Google TV Streamer (`192.168.2.157`, issue #19):
+
+- An empty `MEDIA_STATUS` (`status: []`, `requestId: 0`) arrives ~100 ms after `LOAD`.
+- ~450 ms after `LOAD` the receiver answers with a `MEDIA_STATUS` carrying `mediaSessionId 1`,
+  `currentItemId 1`, top-level `playerState "IDLE"`, `currentTime 0`, `media.contentId` = the LAN
+  URL, **no `idleReason`**, and `extendedStatus {"playerState": "LOADING", "mediaSessionId": 1}`.
+  Nothing in the sequence reports `playing` or `buffering` before that reply.
+- Treating that `IDLE` as end-of-playback tore the cast down ~80 ms after the receiver accepted
+  `LOAD`, before the TV could fetch the file.
+
+`session.py` and `tools/cast_probe.py` therefore resolve every `MEDIA_STATUS` entry through
+`const.effective_player_state(status)`: when the top-level `playerState` is `IDLE`, no `idleReason`
+is present and `extendedStatus.playerState` is a non-`IDLE` state, the extended state is used
+instead and the contradiction is logged (`session.py` at `info`:
+`diop: ignoring media IDLE: extendedStatus playerState=LOADING`; `tools/cast_probe.py` prints
+`ignoring media IDLE: extendedStatus playerState=LOADING`). Every real end of playback
+(`FINISHED`, `CANCELLED`, `ERROR`, `INTERRUPTED`, a bare `IDLE`, or an `extendedStatus` that is
+itself `IDLE`) still tears down, and there is no load deadline: a receiver stuck at `LOADING` keeps
+the session alive until the user stops it, while heartbeat and disconnect handling still end a cast
+whose connection dies.
+
 ## Media server
 
 - `ThreadingHTTPServer` bound to `(lan_ip, 0)`; `lan_ip` is the `bind_host` setting when set,
@@ -72,9 +96,27 @@ status event unset until the `RECEIVER_STATUS` arrives.
 
 ## Measurements (fill in from kodi.log `diop:` lines)
 
-- `MEDIA_STATUS` payloads observed on the Streamer:
-- `idleReason` values observed (`FINISHED`, `CANCELLED`, `ERROR`, `INTERRUPTED`):
+Measured from Windows Python (Python 3.12), not from the Kodi add-on: a 60 s 1280x720 H.264/AAC
+MP4 (25 MB) cast to the Google TV Streamer (`192.168.2.157`) with the media server on
+`192.168.2.142:56954`; states went `connecting -> launching -> loading -> buffering -> playing`,
+then `idle` on stop.
+
+- `MEDIA_STATUS` payloads observed on the Streamer: after `LOAD`, an empty `MEDIA_STATUS`
+  (`status: []`, `requestId: 0`) at +421 ms, then the `LOAD` reply at +483 ms with top-level
+  `playerState "IDLE"` and `extendedStatus.playerState "LOADING"` (no `idleReason`,
+  `currentTime 0`, `mediaSessionId 1`) — see "Transient IDLE after LOAD". Then `BUFFERING` at
+  +780 ms and `PLAYING` at +858 ms with the media entry carrying
+  `videoInfo {width 1280, height 720, hdrType sdr}` and `duration 60`. On `stop()`, a
+  `MEDIA_STATUS` with `IDLE`/`CANCELLED` at +35671 ms.
+- `idleReason` values observed (`FINISHED`, `CANCELLED`, `ERROR`, `INTERRUPTED`): `CANCELLED` on
+  `stop()`; `FINISHED`, `ERROR` and `INTERRUPTED` not observed.
 - `diop: timing load->playing=<ms>ms currentTime>0=<ms>ms` line(s):
+  `diop: timing load->playing=858ms currentTime>0=none` at teardown; the receiver sent no further
+  `MEDIA_STATUS` with `currentTime > 0` during the 35 s cast, so `currentTime>0` stays unmeasured.
+- Media server evidence: `diop: media 192.168.2.157 - "GET /<token>/diop-test.mp4 HTTP/1.1" 206`
+  at +500 ms after the `LOAD` reply, so the media URL is reachable from the Streamer.
+- On the receiver `STOP`: answered with a `RECEIVER_STATUS` without `CC1AD845`, then
+  `state stopping -> idle`.
 
 ## Experiment: MKV/HEVC direct playback
 

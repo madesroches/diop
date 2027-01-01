@@ -91,8 +91,10 @@ class Probe:
             for status in (payload.get("status") or []):
                 if status.get("mediaSessionId") is not None and self.media_session_id is None:
                     self.media_session_id = status["mediaSessionId"]
-                player_state = status.get("playerState")
+                player_state = const.effective_player_state(status)
                 current_time = status.get("currentTime") or 0
+                if player_state != status.get("playerState"):
+                    log("ignoring media IDLE: extendedStatus playerState=%s" % player_state)
                 if player_state == "PLAYING" and self.t_playing is None:
                     self.t_playing = time.monotonic()
                 if current_time > 0 and self.t_progress is None:

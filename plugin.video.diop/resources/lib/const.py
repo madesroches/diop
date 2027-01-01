@@ -73,3 +73,19 @@ def content_type_for(name):
     """Return the MIME type for a file name, or the octet-stream default."""
     extension = os.path.splitext(name)[1].lower()
     return MIME_TYPES.get(extension, DEFAULT_CONTENT_TYPE)
+
+
+def effective_player_state(status):
+    """Return the player state to act on for one MEDIA_STATUS entry.
+
+    The Streamer's Default Media Receiver answers LOAD with a top-level playerState of
+    IDLE while extendedStatus.playerState is LOADING (no idleReason). Trust the
+    extendedStatus state in that contradiction, and only when no idleReason was given.
+    """
+    player_state = status.get("playerState")
+    if player_state != "IDLE" or status.get("idleReason") is not None:
+        return player_state
+    extended = (status.get("extendedStatus") or {}).get("playerState")
+    if extended and extended != "IDLE":
+        return extended
+    return player_state
