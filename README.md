@@ -91,8 +91,9 @@ file path, plus an optional `title`, a `duration` in seconds, `start_time` in se
   `RunPlugin`.
 - **A keymap, a Yatse custom command or JSON-RPC `Player.Open`** passes the URL itself.
 
-`mode=cast-current` casts what Kodi is playing at its position and then stops Kodi's player, so
-"start it on Kodi, then flip it to the TV" needs one command; `mode=stop` stops the active cast.
+`mode=cast-current` casts what Kodi is playing at its position and then stops that player and
+starts the stub player for the cast, so "start it on Kodi, then flip it to the TV" needs one
+command; `mode=stop` stops the active cast.
 
 A cast path must be a local file inside `library_dir` or one of Kodi's local video sources: an SMB,
 UPnP or add-on source path is refused, because the TV fetches the file from this machine over LAN

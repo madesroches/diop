@@ -40,7 +40,7 @@ class CastSession:
         self._media_server = None
         self._stub_server = None
         self._stub_url = None
-        self._last_cast_state = None
+        self._cast_paused = False
         self._mirror_lock = threading.Lock()
         self._temp_dir = None
         self._transport_id = None
@@ -272,6 +272,8 @@ class CastSession:
     def _do_teardown(self, final_state, reason, send_receiver_stop):
         try:
             self._log("diop: teardown (%s)" % reason, "debug")
+            with self._lock:
+                self._cast_paused = False
             self._stop_kodi_stub()
             if send_receiver_stop:
                 self._send_receiver_stop()
@@ -419,15 +421,17 @@ class CastSession:
 
     def _mirror_cast_state(self, player_state):
         """Mirror a Cast pause or resume onto Kodi's stub player."""
-        previous, self._last_cast_state = self._last_cast_state, player_state
-        with self._lock:
-            stub_url = self._stub_url
-        if stub_url is None:
+        if player_state not in ("PAUSED", "PLAYING"):
+            # BUFFERING/LOADING leave the paused flag alone: PAUSED -> BUFFERING -> PLAYING
+            # still resumes Kodi.
             return
-        if player_state == "PAUSED" and previous != "PAUSED":
-            self._run_kodi_command("pause", stub_url)
-        elif player_state == "PLAYING" and previous == "PAUSED":
-            self._run_kodi_command("resume", stub_url)
+        paused = player_state == "PAUSED"
+        with self._lock:
+            was_paused, self._cast_paused = self._cast_paused, paused
+            stub_url = self._stub_url
+        if stub_url is None or was_paused == paused:
+            return
+        self._run_kodi_command("pause" if paused else "resume", stub_url)
 
     def _run_kodi_command(self, kind, stub_url):
         """Call one kodi_player method off the reader thread, under the mirror lock."""
@@ -450,6 +454,7 @@ class CastSession:
         with self._lock:
             stub_url = self._stub_url
             state = self._state
+            cast_paused = self._cast_paused
         if stub_url is None or url != stub_url or self._teardown_started:
             return
         if kind in ("stopped", "ended"):
@@ -460,10 +465,10 @@ class CastSession:
             self._teardown_async(const.STATE_IDLE, "stub %s" % kind, send_receiver_stop=True)
             return
         if kind in ("started", "resumed"):
-            if self._last_cast_state == "PAUSED":
+            if cast_paused:
                 self._send_media_command("PLAY")
         elif kind == "paused":
-            if self._last_cast_state != "PAUSED":
+            if not cast_paused:
                 self._send_media_command("PAUSE")
 
     def _send_media_command(self, kind):

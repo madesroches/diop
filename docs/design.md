@@ -48,10 +48,11 @@ model; the add-on works around them rather than solving them (see Playback).
   seam every caller uses: the add-on's own listing, the "Play on the living-room TV" context-menu
   item (a `kodi.context.item` menu entry that reads `sys.listitem` and runs the plugin URL),
   a keymap / Yatse custom command / JSON-RPC `Player.Open`, and `mode=cast-current`, which casts the
-  item Kodi is playing at its `currentTime` and then stops Kodi's player. The cast request carries
-  a file path, so the trust boundary is an allowlist of roots (`library_dir` plus Kodi's local
-  video sources from `Files.GetSources`) enforced by `library.resolve_path()`; an SMB/UPnP library
-  path is refused, because the media server serves local files only.
+  item Kodi is playing at its `currentTime` and then stops that player and starts the stub player
+  for the cast. The cast request carries a file path, so the trust boundary is an allowlist of
+  roots (`library_dir` plus Kodi's local video sources from `Files.GetSources`) enforced by
+  `library.resolve_path()`; an SMB/UPnP library path is refused, because the media server serves
+  local files only.
 - No native code in the add-on; pure Python standard library only. The Cast protocol needs a
   few lines of protobuf wire format for the message envelope and JSON payloads — too small to
   justify vendoring pychromecast with protobuf, zeroconf and casttube into a Kodi add-on.

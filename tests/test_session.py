@@ -1043,6 +1043,20 @@ class StubPlayerTest(SessionCase):
         self.emit_state(client, "PLAYING")
         self.assertEqual(self.kodi_player.calls, [])
 
+    def test_a_cast_resume_through_buffering_resumes_kodi_once(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PAUSED")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause"]))
+        self.emit_state(client, "BUFFERING")
+        self.assertEqual(self.kodi_player.calls, [("pause", stub_url)])
+        self.emit_state(client, "PLAYING")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause", "resume"]))
+        self.emit_state(client, "PLAYING")
+        self.emit_state(client, "BUFFERING")
+        self.assertEqual(self.kodi_player.calls, [("pause", stub_url), ("resume", stub_url)])
+
     def test_a_kodi_failure_is_logged_at_warning(self):
         session, result = self.start_with_duration(0.5)
 
@@ -1136,6 +1150,31 @@ class StubPlayerTest(SessionCase):
         self.assertEqual(play["mediaSessionId"], 99)
         self.assertIn(((const.NS_MEDIA, "PLAY"), const.MEDIA_COMMAND_TIMEOUT), client.request_timeouts)
         self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause", "resume"]))
+
+    def test_kodi_resumed_after_a_buffering_that_followed_a_pause_sends_a_play(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PAUSED")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause"]))
+        self.emit_state(client, "BUFFERING")
+        session.kodi_event("resumed", stub_url)
+        self.assertTrue(wait_for(lambda: client.payloads(namespace=const.NS_MEDIA, kind="PLAY")))
+        self.assertEqual(len(client.payloads(namespace=const.NS_MEDIA, kind="PLAY")), 1)
+
+    def test_kodi_resumed_after_the_cast_resumed_sends_nothing(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PAUSED")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause"]))
+        self.emit_state(client, "BUFFERING")
+        self.emit_state(client, "PLAYING")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause", "resume"]))
+        session.kodi_event("resumed", stub_url)
+        session.kodi_event("started", stub_url)
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="PLAY"), [])
+        self.assertEqual(self.kodi_player.kinds(), ["pause", "resume"])
 
     def test_kodi_started_while_the_cast_is_paused_sends_a_play(self):
         session, result = self.start_with_duration(0.5)
