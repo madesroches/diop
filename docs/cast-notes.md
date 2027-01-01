@@ -117,12 +117,25 @@ H.264 + AC-3, synthesized with ffmpeg's `testsrc`/`sine` filters):
 - Classification of those fixtures with the add-on's `format.classify()` and the real ffprobe
   (6.1.1): `mkv-h264-ac3.mkv` → `remux` (video `h264` index 0, audio `ac3` index 1),
   `mkv-h264-dts.mkv` → `refuse` naming `DTS`, `mkv-h264-ac3-ass.mkv` → `refuse` naming `ASS`.
-- Remux duration for the fixture: (to fill from the live check)
-- `MEDIA_STATUS` payload carrying `media.duration`, and whether it matches the 20 s source:
-  (to fill from the live check)
-- Media server evidence (`GET ... 206` from `192.168.2.157`): (to fill from the live check)
-- `diop-remux-*` temp directory gone after `stop()` once no request is still streaming:
-  (to fill from the live check)
+- Live cast, driven from Windows Python 3.12.4 with a Windows ffmpeg/ffprobe 9.1 (gyan.dev
+  essentials build) passed as the `ffmpeg` path, media server on `192.168.2.142`:
+  `diop: remuxing mkv-h264-ac3.mkv (video=h264, audio=ac3) to
+  C:\Users\mades\AppData\Local\Temp\diop-remux-mkij1739\mkv-h264-ac3.mp4`, then
+  `diop: remux finished in 0.2s` for the 20 s fixture.
+- States: `connecting -> launching -> loading -> buffering -> playing`; the empty `MEDIA_STATUS`
+  at +375 ms, the `IDLE` + `extendedStatus LOADING` `LOAD` reply at +452 ms (ignored as in issue
+  #19), `GET /<token>/mkv-h264-ac3.mp4 HTTP/1.1" 206` from `192.168.2.157` (debug log), `BUFFERING`
+  at +672 ms, `PLAYING` at +702 ms with `videoInfo {640x360, hdrType sdr}` and `media.duration
+  20` — exactly the 20 s source; `diop: timing load->playing=702ms currentTime>0=none`. The cast
+  played to the end: `IDLE`/`idleReason FINISHED` at +21031 ms, then teardown to `idle`.
+- Refusals on the same path: `mkv-h264-dts.mkv` fails with `cannot cast mkv-h264-dts.mkv: audio
+  codec DTS is not supported by the TV and diop does not transcode (...)` and
+  `mkv-h264-ac3-ass.mkv` with `cannot cast mkv-h264-ac3-ass.mkv: subtitle codec ASS is not
+  supported by the TV (only SRT and WebVTT text subtitles are)`; both end in state `failed`
+  without launching the receiver or creating a temp directory.
+- `diop-remux-*` temp directory: created for the remux (`%TEMP%\diop-remux-<random>\`), removed
+  on teardown — `%TEMP%\diop-remux-*` was empty before the cast and after the cast ended
+  (`FINISHED` at +21 s) and after `stop()`.
 
 ## Media server
 
