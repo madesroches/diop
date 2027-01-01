@@ -233,7 +233,9 @@ Cast reader thread on a request:
     Kodi the file name rather than `None`;
   - otherwise build `xbmcgui.ListItem(title)`: `setPath(stub_url)`, `setMimeType("audio/wav")`,
     `getVideoInfoTag()` → `setTitle(title)` and `setDuration(int(round(duration)))` when a duration
-    is known (the reply's duration wins over the caller's), `setArt(art)` when there is art; and
+    is known (the reply's duration wins over the caller's), and `setArt(art)` with the art
+    resolved by the fallback chain — the `art` argument when it has any non-empty entry, else
+    `kodi.listitem_target()`'s art, `setArt` not called when both are empty; and
     start it with `xbmcplugin.setResolvedUrl(handle, True, item)` when `handle >= 0`, or
     `kodi.play_item(stub_url, item)` when `handle < 0`.
 - `main()`'s `mode=cast` branch parses `duration` (absent → `None`; not a finite number > 0 →
@@ -241,10 +243,11 @@ Cast reader thread on a request:
   `art.<key>` query params into an art dict; it hands the URL's `title` (possibly `None`) and `path`
   to `_start_stub`, which applies the title fallback — so `RunPlugin` from the context menu keeps
   the library item's art even when `sys.listitem` is not visible to the plugin process.
-- `_cast_current` passes the playing item's `path`, its possibly-`None` title, duration and art to
-  `_start_stub` (the fallback there covers a titleless playing item), stops the old player after
-  the cast succeeds and then starts the stub (`stop_player` before `play_item`, since Kodi has one
-  player).
+- `_cast_current` passes the playing item's `path`, its possibly-`None` title and its duration to
+  `_start_stub` (`playing_target()` reports no art, so no art argument is passed — the art fallback
+  chain in `_start_stub` supplies it; the title fallback there covers a titleless playing item),
+  stops the old player after the cast succeeds and then starts the stub (`stop_player` before
+  `play_item`, since Kodi has one player).
 - `context.py` passes `duration=target.get("duration")` and `art=target.get("art")` to
   `control.cast_url`, which gains `duration=None, art=None`: `duration` as `"%.3f"`, each art entry
   as its own `art.<key>=<url>` query parameter (`urlencode`-quoted, only non-empty string values,
@@ -275,9 +278,10 @@ Cast reader thread on a request:
 9. `plugin.video.diop/resources/lib/control.py`: `/cast` `duration` validation, `cast_path`
    `duration`, `cast_url` `duration` and `art.<key>`.
 10. `plugin.video.diop/default.py` and `plugin.video.diop/context.py`: the stub listitem hand-off
-    in `_start_stub`, `_cast`'s new `duration` argument (forwarded to `cast_path`) and the parsed
-    `art` dict passed through to `_start_stub`, `_parse_duration`, art params, `cast-current`
-    ordering.
+    in `_start_stub` (including its art fallback chain: the `art` argument, else
+    `kodi.listitem_target()`'s art), `_cast`'s new `duration` argument (forwarded to `cast_path`)
+    and the parsed `art` dict passed through to `_start_stub`, `_parse_duration`, art params,
+    `cast-current` ordering.
 11. `plugin.video.diop/addon.xml`: bump `version` to `0.3.2`, update the `<description>`; add the
     `v0.3.2` entry to `plugin.video.diop/changelog.txt`.
 12. Tests (see Testing Strategy), including the `tests/fake_xbmc.py` additions.
@@ -331,6 +335,21 @@ Cast reader thread on a request:
   invocation and no temp file are involved.
 - A cast whose duration is unknown (no ffprobe and no listitem duration) gets no stub and behaves
   as before, logged at `info`.
+- AFK: The silent `audio/wav` stub and its Manual Verification steps 1 and 2 stay as planned; the
+  live runs record which Kodi player opens the stub (`Player.GetActivePlayers` type) and what
+  Yatse's now-playing screen shows for title, art and the scrubber, and if Kodi opens it in its
+  audio player and Yatse's music screen lacks the art or the scrubber, the fallback is a
+  video-bearing stub (a 1 fps H.264 MP4 whose samples all point at one embedded keyframe) as a
+  separate change.
+- AFK: `setResolvedUrl(handle, True, item)` with the HTTP `audio/wav` stub URL stays as planned;
+  Manual Verification 1 records whether Kodi 21 starts the player without `setContentLookup(False)`
+  or an explicit MIME lookup, and if it does not, the fallback is the one-line listitem change
+  adding `setContentLookup(False)` before the player hand-off.
+- AFK: The stub listitem's art comes from `_start_stub`'s fallback chain — its `art` argument when
+  it has a non-empty entry, else `kodi.listitem_target()`'s art — and `playing_target()` gains no
+  `art` key, so `_cast_current` passes only the playing item's `path`, its possibly-`None` title and
+  its duration to `_start_stub`; the `tests/test_default.py` expectation that
+  `kodi.listitem_target()`'s art reaches `setArt` stays.
 
 ## Documentation
 
@@ -445,14 +464,15 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   the stub path, `audio/wav`, title and
   duration and never `_finish`'s `(handle, False)`; `handle < 0` calls
   `xbmc.Player().play(stub_url, item)` and no
-  `setResolvedUrl`; art from `art.poster=` params and from `kodi.listitem_target()` reaches
-  `setArt`; the reply's duration wins over the URL's; a reply without `stub_url` still resolves
-  `False` and never plays; a `ControlError` notifies, resolves `False` and never plays; `mode=cast`
-  with `duration=12.5` and `art.poster=http://x` passes `duration=12.5` to `cast_path` and
-  `art={"poster": "http://x"}` to `_start_stub`; an unparsable, zero, negative or infinite
-  `duration` notifies `Invalid duration`, never calls `cast_path` and resolves
-  a real handle; `cast-current` passes the playing duration, stops the old player before starting
-  the stub, and leaves both alone when the cast fails; `cast-current` with a `None`-title playing
+  `setResolvedUrl`; art from `art.poster=` params reaches `setArt`, and an empty `art` argument
+  falls back to `kodi.listitem_target()`'s art (also reaching `setArt`, and `setArt` not called
+  when both are empty); the reply's duration wins over the URL's; a reply without `stub_url`
+  still resolves `False` and never plays; a `ControlError` notifies, resolves `False` and never
+  plays; `mode=cast` with `duration=12.5` and `art.poster=http://x` passes `duration=12.5` to
+  `cast_path` and `art={"poster": "http://x"}` to `_start_stub`; an unparsable, zero, negative or
+  infinite `duration` notifies `Invalid duration`, never calls `cast_path` and resolves a real
+  handle; `cast-current` passes the playing duration, stops the old player before starting the
+  stub, and leaves both alone when the cast fails; `cast-current` with a `None`-title playing
   target still starts the stub with the file name as its title.
 - `tests/test_context.py` — a listitem target with art and duration produces a URL carrying
   `duration` and `art.<key>` params; a target without them still produces the plain URL.
@@ -495,20 +515,4 @@ Kodi with real playback, the physical Streamer and Yatse.
 
 ## Open Questions
 
-- Does Kodi 21 open the `audio/wav` stub in its video player (`Player.GetActivePlayers` type
-  `video`) or its audio player, and does Yatse's now-playing screen show title, art and the
-  scrubber for either? Manual Verification 2; if the audio player opens it and Yatse's music screen
-  lacks the art or scrubber, the fallback is a video-bearing stub (a 1 fps H.264 MP4 whose samples
-  all point at one embedded keyframe) as a separate change.
-- Does `setResolvedUrl(handle, True, item)` with an HTTP `audio/wav` URL start the player in Kodi
-  21 without `setContentLookup(False)`/an explicit MIME lookup? Manual Verification 1; a wrong
-  answer is a one-line listitem change.
-- Where does the stub listitem's art come from? `playing_target()` returns no `art`, so the Plugin
-  section's `_cast_current` "passes the playing item's `path`, its possibly-`None` title, duration
-  and art to `_start_stub`" has no source, while the Testing Strategy expects art from both
-  `art.poster=` params and `kodi.listitem_target()` to reach `setArt`, which `_start_stub`'s
-  description does not provide — decide which fix to apply: either give `_start_stub` an art
-  fallback chain (`art` argument, else `kodi.listitem_target()`'s art) and drop "and art" from the
-  `_cast_current` sentence, or add an `"art"` key to `playing_target()` (from `Player.GetItem`
-  `properties: ["title", "art"]`) and drop the `kodi.listitem_target()` art expectation from the
-  test.
+None.
