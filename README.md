@@ -114,7 +114,8 @@ A keymap — `special://profile/keymaps/diop.xml` — that flips the playing ite
 
 ## Releasing
 
-1. Bump `version` in `plugin.video.diop/addon.xml` and add the matching `vX.Y.Z` entry at the top of
+1. Bump `version` in `plugin.video.diop/addon.xml` — incrementing the last component (patch), so
+   `0.3.0` becomes `0.3.1` — and add the matching `vX.Y.Z` entry at the top of
    `plugin.video.diop/changelog.txt` in a pull request.
 2. When `repository.diop/addon.xml`'s `version` changes, update the `repository.diop-X.Y.Z.zip`
    filename in the install steps above to match: the build names the zip from that version and
