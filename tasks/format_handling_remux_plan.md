@@ -62,7 +62,7 @@ MP3/Opus/FLAC (Vorbis cannot go into MP4). Supported subtitles: SRT (`subrip`) a
 | Container (extension) | Video | Audio | Subtitles | Action |
 |---|---|---|---|---|
 | MP4, M4V, MOV, WebM, MP2T (`.mp4 .m4v .mov .webm .ts`) | supported | none, or ≥1 supported | – (not checked) | cast as-is, `content_type_for(name)` |
-| MKV (`.mkv`) | in the MP4-copyable set | none, or ≥1 in the MP4-copyable set | none, or ≥1 supported | remux to MP4 (`video/mp4`), first supported audio track |
+| MKV (`.mkv`) | in the MP4-copyable set | none, or ≥1 in the MP4-copyable set | none, or ≥1 supported | remux to MP4 (`video/mp4`), first audio stream in the MP4-copyable set |
 | any | outside the supported set (MPEG-2, VC-1, WMV3…) | – | – | refuse: video codec |
 | any | supported | streams present, none supported (DTS, TrueHD…) | – | refuse: audio codec |
 | MKV | supported | supported | streams present, none supported (PGS, VobSub, ASS…) | refuse: subtitle codec |
@@ -137,7 +137,10 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   from the probe — including the `OSError`s `probe_streams` maps to one — is caught and becomes
   the extension-only fallback above. `probe` defaults to `probe_streams` and is injectable for
   tests, so the whole table is testable without ffmpeg. The extension is lower-cased first (as
-  `content_type_for` does), so `.MKV` and `.MP4` classify like `.mkv` and `.mp4`.
+  `content_type_for` does) and tested against `const.LIBRARY_EXTENSIONS`, with the `.mkv` remux
+  row handled before the as-is check, so listing and classification share one accepted set;
+  `.MKV` and `.MP4` classify like `.mkv` and `.mp4`. `Plan.audio` is the first supported audio
+  stream for a `PLAY` and the first audio stream in the MP4-copyable set for a `REMUX`.
 - `remux_command(plan, destination, ffmpeg=DEFAULT_FFMPEG)` → argv, exactly:
 
   ```
@@ -189,6 +192,7 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
       raise CastError(str(error))
   with self._resource_lock:
       self._temp_dir = prepared.temp_dir
+  self._check_abort()
   content_type = prepared.content_type
   lan_ip = media_server.resolve_lan_ip(self.bind_host, self.device_host)
   server = media_server.MediaServer(prepared.path, lan_ip,
@@ -198,7 +202,9 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   Everything after that is unchanged, so a refusal or remux failure goes through the existing
   `start()` → `_handle_start_failure` path: `diop: cast failed: <message>` at `error`, state
   `failed`, no receiver or media server touched. An abort during remux lands there with
-  `_abort_event` set and ends `idle`, as an abort during `connect()` does today.
+  `_abort_event` set and ends `idle`, as an abort during `connect()` does today. `start()`'s
+  generic `except Exception` branch raises `CastError("cast aborted")` when `_abort_event` is set,
+  as `_handle_start_failure` already tests that flag.
 - `_close_resources` (`:250`) also swaps out `self._temp_dir` and, after stopping the server,
   `shutil.rmtree(temp_dir)` inside a `try`/`except Exception` that logs at `debug`. It is the single
   cleanup site: `_do_teardown` calls it on every path (stop, idle, failure, disconnect) and
@@ -207,7 +213,7 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
 
 ### Settings, timeout, listing
 
-- `resources/settings.xml`: `<setting id="ffmpeg_path" type="text" label="path to the ffmpeg
+- `resources/settings.xml`: `<setting id="ffmpeg_path" type="text" label="Path to the ffmpeg
   executable (empty = ffmpeg on PATH)" default="" />`.
 - `kodi.settings()` returns `"ffmpeg_path": addon.getSetting("ffmpeg_path") or
   const.DEFAULT_FFMPEG`; `service.py` passes `ffmpeg=settings["ffmpeg_path"]` to `SessionManager`.
@@ -317,7 +323,8 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
     VP9+Opus → `play`/`video/webm`; ts H.264+MP3 → `play`/`video/mp2t`; ts H.264+MP3 with a DVB
     subtitle → `play`; `film.MKV` H.264+AC-3 → `remux`; `film.MP4` H.264+AAC → `play`; mkv
     H.264+AC-3 → `remux`/`video/mp4` with the right stream indices; mkv HEVC+AAC → `remux` (HEVC);
-    mkv H.264 with audio `[dca, ac3]` → `remux` picking the AC-3 index; mkv H.264 + cover-art
+    mkv H.264 with audio `[dca, ac3]` → `remux` picking the AC-3 index; mkv H.264 with audio
+    `[vorbis, aac]` → `remux` picking the AAC index; mkv H.264 + cover-art
     video stream + real video stream → remux maps the real video index; mkv video-only (no audio)
     → `remux` with `audio is None`; mkv H.264+DTS-only (audio codec `dca`) → `refuse`, reason
     naming the file and `DTS`; mkv H.264+AC-3+PGS-only subtitles → `refuse`, reason naming `PGS`;
