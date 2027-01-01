@@ -10,7 +10,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 from build_repo import (BuildError, build, build_zip, find_addons, read_addon,
-                        render_addons_xml)
+                        render_addons_xml, render_index_html)
 
 PLUGIN_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <addon id="plugin.video.diop" name="Diop" version="0.1.0" provider-name="diop">
@@ -140,6 +140,28 @@ class RenderAddonsXmlTest(unittest.TestCase):
         self.assertIn('    <extension point="xbmc.addon.metadata">', text)
 
 
+class RenderIndexHtmlTest(unittest.TestCase):
+    def test_links_repository_zip(self):
+        text = render_index_html(["repository.diop/repository.diop-0.1.0.zip"])
+        self.assertIn("<title>Diop add-on repository</title>", text)
+        self.assertIn('<a href="repository.diop/repository.diop-0.1.0.zip">'
+                      "repository.diop-0.1.0.zip</a>", text)
+        self.assertIn('<a href="addons.xml">addons.xml</a>', text)
+        self.assertIn('<a href="addons.xml.md5">addons.xml.md5</a>', text)
+
+    def test_escapes_href_and_text(self):
+        text = render_index_html(['repository.evil/a&b<c>.zip'])
+        self.assertIn('<a href="repository.evil/a&amp;b&lt;c&gt;.zip">'
+                      "a&amp;b&lt;c&gt;.zip</a>", text)
+        self.assertNotIn("<c>", text)
+
+    def test_empty_list_still_returns_page(self):
+        text = render_index_html([])
+        self.assertIn("<title>Diop add-on repository</title>", text)
+        self.assertIn("<a href=\"addons.xml\">addons.xml</a>", text)
+        self.assertNotIn("<li>", text)
+
+
 class BuildTest(unittest.TestCase):
     def make_repo(self, root):
         plugin = make_addon(root, "plugin.video.diop", "0.1.0")
@@ -163,6 +185,29 @@ class BuildTest(unittest.TestCase):
             self.assertTrue((out / "repository.diop" / "repository.diop-0.1.0.zip").is_file())
             index = ET.fromstring(addons_xml)
             self.assertEqual([child.get("id") for child in index], ["plugin.video.diop"])
+            self.assertTrue((out / "index.html").is_file())
+
+    def test_build_index_links_only_repository_zips(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            root.mkdir()
+            self.make_repo(root)
+            out = Path(temp) / "dist"
+            build(root, out)
+            text = (out / "index.html").read_text(encoding="utf-8")
+            self.assertIn('href="repository.diop/repository.diop-0.1.0.zip"', text)
+            self.assertNotIn("plugin.video.diop", text)
+
+    def test_rebuild_index_is_byte_identical(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            root.mkdir()
+            self.make_repo(root)
+            out = Path(temp) / "dist"
+            build(root, out)
+            first = (out / "index.html").read_bytes()
+            build(root, out)
+            self.assertEqual((out / "index.html").read_bytes(), first)
 
     def test_rebuild_clears_stale_output(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -222,6 +267,15 @@ class RealRepoBuildTest(unittest.TestCase):
                              / ("%s-%s.zip" % (repository_id, repository_version))).is_file())
             index = ET.fromstring((out / "addons.xml").read_bytes())
             self.assertEqual([child.get("id") for child in index], ["plugin.video.diop"])
+            site_index = (out / "index.html").read_text(encoding="utf-8")
+            plugin_zip = out / plugin_id / ("%s-%s.zip" % (plugin_id, plugin_version))
+            with zipfile.ZipFile(plugin_zip) as archive:
+                changelog = archive.read("%s/changelog.txt" % plugin_id).decode("utf-8")
+            newest = next(line.strip() for line in changelog.splitlines() if line.strip())
+            self.assertEqual(newest, "v%s" % plugin_version)
+            self.assertIn("<a href=\"%s/%s-%s.zip\">" % (repository_id, repository_id,
+                                                         repository_version), site_index)
+            self.assertNotIn("plugin.video.diop", site_index)
 
 
 if __name__ == "__main__":

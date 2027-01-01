@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Build the Kodi add-on repository index and zips.
 
-Writes addons.xml, addons.xml.md5 and one <id>/<id>-<version>.zip per add-on, ready to
-be served from GitHub Pages.
+Writes addons.xml, addons.xml.md5, one <id>/<id>-<version>.zip per add-on and an
+index.html listing the repository zips, ready to be served from GitHub Pages.
 """
 
 import argparse
 import hashlib
+import html
 import shutil
 import xml.etree.ElementTree as ET
 import zipfile
@@ -108,6 +109,37 @@ def render_addons_xml(addon_sources):
     return '<?xml version="1.0" encoding="UTF-8"?>\n<addons>\n%s\n</addons>\n' % "\n".join(bodies)
 
 
+def render_index_html(zip_hrefs):
+    """Render the site root index.html listing the repository add-on zips."""
+    items = []
+    for href in zip_hrefs:
+        name = href.rsplit("/", 1)[-1]
+        items.append('    <li><a href="%s">%s</a></li>'
+                     % (html.escape(href, quote=True), html.escape(name, quote=True)))
+    lines = "\n".join(items)
+    if lines:
+        lines += "\n"
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '  <meta charset="utf-8">\n'
+        "  <title>Diop add-on repository</title>\n"
+        "</head>\n"
+        "<body>\n"
+        "  <h1>Diop add-on repository</h1>\n"
+        "  <p>Install the repository in Kodi: Settings &rarr; Add-ons &rarr; "
+        "Install from zip file.</p>\n"
+        "  <ul>\n"
+        "%s"
+        "  </ul>\n"
+        '  <p><a href="addons.xml">addons.xml</a> '
+        '&middot; <a href="addons.xml.md5">addons.xml.md5</a></p>\n'
+        "</body>\n"
+        "</html>\n"
+    ) % lines
+
+
 def _prepare_out(out):
     if out.exists() and not out.is_dir():
         raise BuildError("%s exists and is not a directory" % out)
@@ -146,7 +178,12 @@ def build(root, out):
     addons_xml.write_bytes(addons_bytes)
     checksum = out / "addons.xml.md5"
     checksum.write_text("%s\n" % hashlib.md5(addons_bytes).hexdigest(), encoding="utf-8")
-    return [addons_xml, checksum] + written
+    repository_hrefs = ["%s/%s-%s.zip" % (addon_id, addon_id, version)
+                        for _, addon_id, version in addons
+                        if addon_id.startswith("repository.")]
+    index_html = out / "index.html"
+    index_html.write_text(render_index_html(repository_hrefs), encoding="utf-8")
+    return [addons_xml, checksum, index_html] + written
 
 
 def main(argv=None):
