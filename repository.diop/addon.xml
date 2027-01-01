@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<addon id="repository.diop" name="Diop repository" version="0.1.0" provider-name="diop">
+    <extension point="xbmc.addon.repository" name="Diop repository">
+        <dir minversion="21.0.0">
+            <info compressed="false">https://madesroches.github.io/diop/addons.xml</info>
+            <checksum>https://madesroches.github.io/diop/addons.xml.md5</checksum>
+            <datadir zip="true">https://madesroches.github.io/diop/</datadir>
+        </dir>
+    </extension>
+    <extension point="xbmc.addon.metadata">
+        <summary lang="en_GB">Diop add-on repository</summary>
+        <description lang="en_GB">Installs and updates the Diop video add-on on Kodi 21 and later.</description>
+        <platform>all</platform>
+        <license>Apache-2.0</license>
+    </extension>
+</addon>

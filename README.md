@@ -34,6 +34,13 @@ LAN. Pure Python standard library, nothing to compile.
 `python3 tools/cast_probe.py <host> <file>` casts one file without Kodi, for debugging the receiver
 (`--content-type`, `--connect-payload full|bare`, `--envelope full|minimal`).
 
+### From the Kodi repository
+
+The add-on is also served from the Kodi add-on repository at
+`https://madesroches.github.io/diop/`. Install the repository once on a Kodi 21 box from
+`https://madesroches.github.io/diop/repository.diop/repository.diop-0.1.0.zip`
+(Settings → Add-ons → Install from zip file).
+
 ## What it is
 
 A Kodi video add-on on the machine that holds the library. It serves the video over the home LAN
