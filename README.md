@@ -15,27 +15,59 @@ home LAN. No discovery, no remuxing, no player state yet. The design lives in
 Requirements: Kodi 21+ on the machine that holds the library, and a Google TV Streamer on the same
 LAN. Pure Python standard library, nothing to compile.
 
+### From the Kodi repository (users, the default)
+
+The add-on is served from the Kodi add-on repository at `https://madesroches.github.io/diop/`.
+Install the repository once and let Kodi manage updates:
+
+1. Add the site as a file source once: Settings → File manager → Add source →
+   `https://madesroches.github.io/diop/` (name it `diop`).
+2. Settings → Add-ons → Install from zip file → `diop` → `repository.diop-0.1.0.zip`. If the
+   source route is blocked, download
+   `https://madesroches.github.io/diop/repository.diop/repository.diop-0.1.0.zip` first and install
+   the downloaded file instead.
+3. Settings → Add-ons → Install from repository → Diop repository → Video add-ons → Diop →
+   Install.
+
+Updates come through Kodi's add-on manager when a new version is published (a higher version in
+`addons.xml`).
+
+### From a checkout (development)
+
 1. Symlink the `plugin.video.diop` directory of this repository into Kodi's add-ons directory, for
    example
    `ln -s /home/mad/diop/plugin.video.diop ~/.kodi/addons/plugin.video.diop`.
-2. Enable the add-on in Kodi (Settings → Add-ons → My add-ons → Video add-ons → Diop). Enabling it
+2. Update with `git pull`.
+
+Kodi's updater replaces a symlinked add-on with a downloaded copy, so do not install
+`repository.diop` on a machine where `plugin.video.diop` is a symlink. Developers symlink, users
+install from the repository.
+
+### Configure and cast (both paths)
+
+1. Enable the add-on in Kodi (Settings → Add-ons → My add-ons → Video add-ons → Diop). Enabling it
    also enables its service, which owns the media HTTP server and the Cast session.
-3. In the add-on settings set `library_dir` to the directory holding the videos, and check
+2. In the add-on settings set `library_dir` to the directory holding the videos, and check
    `device_host` (`192.168.2.157`) and `device_name` (`Salle de séjour`). `bind_host` is only
    needed on a machine with several network interfaces.
-4. Restart Kodi. The service reads the settings once at startup, so a settings change needs a
+3. Restart Kodi. The service reads the settings once at startup, so a settings change needs a
    restart.
-5. Open Video add-ons → Diop, pick a file. "Stop casting" is the first item of the listing.
+4. Open Video add-ons → Diop, pick a file. "Stop casting" is the first item of the listing.
 
 `python3 tools/cast_probe.py <host> <file>` casts one file without Kodi, for debugging the receiver
 (`--content-type`, `--connect-payload full|bare`, `--envelope full|minimal`).
 
-### From the Kodi repository
+## Releasing
 
-The add-on is also served from the Kodi add-on repository at
-`https://madesroches.github.io/diop/`. Install the repository once on a Kodi 21 box from
-`https://madesroches.github.io/diop/repository.diop/repository.diop-0.1.0.zip`
-(Settings → Add-ons → Install from zip file).
+1. Bump `version` in `plugin.video.diop/addon.xml` and add the matching `vX.Y.Z` entry at the top of
+   `plugin.video.diop/changelog.txt` in a pull request.
+2. Merge the pull request to `main`.
+3. Tag the merge commit and push the tag:
+   `git tag vX.Y.Z && git push origin vX.Y.Z`.
+
+The Release workflow checks the tag against `addon.xml` and the changelog, runs the tests, builds
+the repository and deploys it to GitHub Pages; Kodi then offers the update. Pushing to `main`
+without a tag only runs the tests and the build, so an untagged version is never published.
 
 ## What it is
 

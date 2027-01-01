@@ -1,0 +1,3 @@
+v0.1.0
+- Proof-of-concept release: list the videos of one directory and cast the chosen file to a Google
+  TV Streamer's built-in Cast receiver over the LAN.
