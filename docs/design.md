@@ -20,8 +20,8 @@ out of scope.
   page-size aligned. Play accepts 37 while the TV floor is 34; targeting it early avoids a retrofit.
 - Rust core builds for `aarch64-linux-android` with `cargo-ndk`; UI in Kotlin with Compose for TV.
   (Open: Flutter with a Dart binding, as Mydia does.)
-- The Android app is the display node (below). With a Kodi display bridge the player is Kodi's, so
-  the UI choice matters only for the standalone player.
+- The Android app is the display node (below), and its player is the only player on the TV, so the
+  UI choice is a real decision, not something a Kodi display bridge hides.
 
 ## Android 17 local network permission
 
@@ -57,46 +57,57 @@ iroh, by node key. Two candidates, not yet chosen:
   reads; a **display node** pulls ranges from a source node and hands them to a player. A node
   knows nothing about Kodi or about any bridge.
 - **Bridge** — a UI adapter that lets an existing front-end use a node. A **source bridge** (a
-  Kodi video add-on next to the library) registers file paths with the source node. A **display
-  bridge** (a Kodi video add-on on the TV) lists what the display node offers and resolves one for
-  playback. A bridge never moves media and holds no iroh binding; the node holds the native code.
+  Kodi video add-on next to the library) registers file paths with the source node and asks it to
+  cast. A bridge never moves media and holds no iroh binding; the node holds the native code.
 
-The seam is loopback HTTP:
+Kodi runs on the office machine that holds the library, so the Kodi video add-on is a source
+bridge and shares a box with the source node. The display node is a standalone Android app on the
+table TV. There is no display bridge in the first milestone: Kodi is not installed on the TV, and a
+bridge is only needed where a front-end runs.
+
+The seam is loopback HTTP on the office machine:
 
 - Source node: `POST /offer {path, title, duration}` — the source bridge registers a file; the node
   serves it as range reads over iroh.
-- Display node: `GET /offers` — what paired sources expose (title, duration, path, node key).
-- Display node: `POST /pull {source, path}` → `http://127.0.0.1:port/stream/<id>`, honouring
-  `Range`, so seeking behaves normally while the node does iroh range reads underneath.
+- Source node: `POST /cast {path, display?}` — the source bridge asks the node to tell a configured
+  display node to play that path. `display` defaults to the configured display node.
+- Source node: playback control (pause, seek, stop), relayed to the display node.
 
-In Kodi the display bridge is a Python video add-on: list `/offers`, call `setResolvedUrl` with the
-loopback URL. On Android the display node must be running first, so the bridge launches it with
-`StartAndroidActivity(package, ...)` and polls the port. The node app, not Kodi, carries the
-`ACCESS_LOCAL_NETWORK` prompt. A Kodi VFS add-on would make `iroh://` a filesystem, but VFS add-ons
-are C++; the loopback path gets seeking without native code inside Kodi.
+Yatse drives Kodi over JSON-RPC and knows nothing about diop. The add-on keeps Kodi in a playing
+state (a `setResolvedUrl` stub or player state) while the picture is on the TV, so Yatse's
+scrubber and transport buttons keep working; the add-on relays them through the source node. The
+node app, not Kodi, carries the Android 17 `ACCESS_LOCAL_NETWORK` prompt. A Kodi VFS add-on would
+make `iroh://` a filesystem, but VFS add-ons are C++; the loopback cast path gets seeking without
+native code inside Kodi.
 
-Names, so they stay straight: source node, display node, source bridge, display bridge. "Stream
-writer" was the working label for a bridge; a bridge never writes media, the node moves it.
+Names, so they stay straight: source node, display node, source bridge. "Stream writer" was the
+working label for a bridge; a bridge never writes media, the node moves it.
 
 ## Pairing and control
 
-Open: a ticket (node address), a QR code, or a short claim code as Mydia uses.
+The display node's endpoint key lives in the app's persistent storage, so its node id is static:
+configure it once and it survives reboots, re-installs of the app and IP changes. The source node's
+config lists the display nodes it may cast to; most households have one.
 
-The shape closest to the Yatse remote: the phone scans the source node's ticket and browses its
-offers; the display node shows its own ticket, the phone scans that too; picking a movie sends the
-display node "play X from source Y". The display node dials the source node directly — the phone
-is a remote and never in the media path.
+- First-time setup: the source node browses display nodes on the local network (mDNS/DNS-SD) and
+  the picker writes the chosen node id into config. Nobody types an address.
+- At cast time the source node dials the configured node id: mDNS resolves the LAN address at
+  home, a relay when it is not, with no discovery step in the hot path.
+- The display node accepts a cast from a trusted source and confirms on the TV the first time.
+  Being on the same Wi-Fi must not be enough to drive the screen.
+- Revoking a source is removing it from the display node's trusted list. Replacing the display's
+  key changes its node id, so configured sources add the new one.
 
-Whoever holds the display node's ticket can drive it: accept the first connection on the TV, and
-let tickets be shown on demand and revoked.
+Tickets, QR codes and short claim codes are deferred. A node ticket is 63 to 135+ characters of
+base32, so it is an off-LAN escape hatch, not a pairing mechanism, and no phone sits in the pairing
+path or the media path.
 
 ## Playback
 
-Two surfaces, one endpoint. Standalone, the display node plays with ExoPlayer/Media3 and hardware
-decode; with a display bridge, Kodi's player renders. Both read the display node's loopback HTTP
-endpoint, which translates `Range` requests into iroh stream reads, so seeking, buffering and
-bitrate switching behave normally; a custom Media3 `DataSource` is the lighter alternative for the
-standalone path.
+The TV displays. The display node plays with ExoPlayer/Media3 and hardware decode, reading ranges
+from the source node over iroh through a custom Media3 `DataSource`, so seeking, buffering and
+bitrate switching behave normally without a loopback HTTP server on the TV. With no display bridge
+there is no loopback consumer on the TV; a `GET /stream/<id>` server only returns if one appears.
 
 ## Play Store
 
@@ -119,6 +130,6 @@ standalone path.
 
 - Live (`iroh-live`) or files (`iroh-blobs`) first?
 - Kotlin Compose for TV, or Flutter like Mydia?
-- Display bridge in the first milestone, or the standalone player first?
+- Whether a display bridge (Kodi installed on the TV) ever returns.
 - iroh's public relays, or a relay we run?
 - Distribution: sideload, F-Droid, Play Store?
