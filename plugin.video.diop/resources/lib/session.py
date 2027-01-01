@@ -99,9 +99,19 @@ class CastSession:
         client.send(const.RECEIVER_ID, const.NS_CONNECTION, dict(const.CONNECT_PAYLOAD))
 
         self._set_state(const.STATE_LAUNCHING)
-        client.send(const.RECEIVER_ID, const.NS_RECEIVER,
-                    {"type": "LAUNCH", "appId": const.DEFAULT_MEDIA_RECEIVER})
-        outcome = self._wait(self._receiver_status_event, const.RECEIVER_STATUS_TIMEOUT)
+        # One deadline for both waits: the reply may be a LAUNCH_STATUS that leaves the
+        # receiver status event unset until the RECEIVER_STATUS arrives.
+        launch_deadline = time.monotonic() + const.RECEIVER_STATUS_TIMEOUT
+        reply = client.request(const.RECEIVER_ID, const.NS_RECEIVER,
+                               {"type": "LAUNCH", "appId": const.DEFAULT_MEDIA_RECEIVER},
+                               const.RECEIVER_STATUS_TIMEOUT)
+        if reply.get("type") == "LAUNCH_ERROR":
+            raise CastError("LAUNCH failed: %s" % (reply.get("reason") or "unknown error"))
+        if self._receiver_status_event.is_set():
+            outcome = "ok"
+        else:
+            outcome = self._wait(self._receiver_status_event,
+                                 max(0.0, launch_deadline - time.monotonic()))
         if outcome == "abort":
             raise CastError("cast aborted")
         if outcome == "lost":
@@ -282,8 +292,14 @@ class CastSession:
                           % (app.get("appId"), self._session_id, self._transport_id))
                 self._receiver_status_event.set()
                 return
-        self._log("diop: RECEIVER_STATUS without %s: %s"
-                  % (const.DEFAULT_MEDIA_RECEIVER, json.dumps(payload)), "debug")
+        message = "diop: RECEIVER_STATUS without %s: %s" % (const.DEFAULT_MEDIA_RECEIVER,
+                                                           json.dumps(payload))
+        if not applications and self._teardown_started:
+            # A successful receiver STOP is answered by exactly this reply (no applications),
+            # so it is expected during teardown and not a missing-app failure.
+            self._log(message, "debug")
+            return
+        self._log(message, "info")
 
     def _handle_media_status(self, payload):
         elapsed = ""

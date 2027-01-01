@@ -32,12 +32,35 @@ placeholder sections the measurements and the two cheap experiments fill in on r
   `PONG` counts as a dead connection.
 - `urn:x-cast:com.google.cast.receiver` (always to `receiver-0`) — `LAUNCH {"appId": "CC1AD845"}`,
   `STOP {"sessionId": ...}`; answers are `RECEIVER_STATUS` with `status.applications[]` carrying
-  `appId`, `sessionId`, `transportId`.
+  `appId`, `sessionId`, `transportId`, or `LAUNCH_ERROR` with a `reason`. See "Receiver launch"
+  below: `LAUNCH` must carry a `requestId`.
 - `urn:x-cast:com.google.cast.media` (to the app's `transportId`) — `LOAD` with `media.contentId`
   (the LAN URL), `media.contentType`, `media.streamType: "BUFFERED"`,
   `media.metadata: {"metadataType": 0, "title": ...}`, `autoplay: true`, `currentTime: 0`;
   `STOP` with `mediaSessionId`. Replies and updates are `MEDIA_STATUS` with
   `status[].mediaSessionId`, `playerState`, `idleReason`, `currentTime`.
+
+## Receiver launch
+
+Measured on the Google TV Streamer (`192.168.2.157`):
+
+- `LAUNCH` must carry a `requestId`. Without one the Streamer answers nothing for 20 s and launches
+  nothing, which used to surface as "timed out waiting for the receiver to launch CC1AD845".
+- With a `requestId`, `LAUNCH` is answered by `LAUNCH_STATUS` after ~13 ms and then by a
+  `RECEIVER_STATUS` naming `CC1AD845` after ~2.63 s from a cold receiver.
+- `LAUNCH_ERROR` carries a `reason` (`CANCELLED` is the one pychromecast retries); it is reported
+  as `LAUNCH failed: <reason>` and not retried.
+- `CONNECT` alone produces no unsolicited `RECEIVER_STATUS`, so the session has to launch before it
+  can learn `sessionId`/`transportId`.
+- `LAUNCH_STATUS` and `MULTIZONE_STATUS` are messages `CastClient` does not handle; they and any
+  other unrecognised receiver message are logged at `info` (`diop: unhandled message in ...`), and a
+  `RECEIVER_STATUS` without `CC1AD845` is logged at `info` too, so a failed cast leaves a trace in
+  `kodi.log` without Kodi debug logging.
+
+`session.py` and `tools/cast_probe.py` therefore send `LAUNCH` through `CastClient.request()` with
+`RECEIVER_STATUS_TIMEOUT` and spend one deadline on both waits: the reply may already be the
+`RECEIVER_STATUS` (which also reached `on_status`), or a `LAUNCH_STATUS` that leaves the receiver
+status event unset until the `RECEIVER_STATUS` arrives.
 
 ## Media server
 

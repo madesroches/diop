@@ -83,6 +83,21 @@ def inbound(payload, namespace=const.NS_MEDIA, source="receiver-0", destination=
     return frame_message(source, destination, namespace, payload)
 
 
+class Logs(list):
+    """Log messages in order, each paired with the level it was logged at."""
+
+    def __init__(self):
+        super().__init__()
+        self.levels = []
+
+    def add(self, message, level="info"):
+        self.append(message)
+        self.levels.append(level)
+
+    def levels_of(self, needle):
+        return [level for message, level in zip(self, self.levels) if needle in message]
+
+
 class CastClientTest(unittest.TestCase):
     HEARTBEAT_INTERVAL = const.HEARTBEAT_INTERVAL
     HEARTBEAT_TIMEOUT = const.HEARTBEAT_TIMEOUT
@@ -94,9 +109,9 @@ class CastClientTest(unittest.TestCase):
     def make_client(self, **kwargs):
         statuses = []
         disconnects = []
-        logs = []
+        logs = Logs()
         client = CastClient("127.0.0.1", on_status=statuses.append, on_disconnect=disconnects.append,
-                            log=lambda message, level="info": logs.append(message), **kwargs)
+                            log=logs.add, **kwargs)
         sock = FakeSocket()
         client.connect(sock=sock)
         self.addCleanup(client.close)
@@ -205,10 +220,67 @@ class CastClientTest(unittest.TestCase):
         time.sleep(0.45)
         self.assertEqual(disconnects, [])
 
-    def test_unhandled_receiver_message_is_logged(self):
+    def test_unhandled_receiver_message_is_logged_at_info(self):
         client, sock, statuses, _, logs = self.make_client()
         sock.feed(inbound({"type": "LAUNCH_ERROR", "reason": "CANCELLED"}, namespace=const.NS_RECEIVER))
         self.assertTrue(wait_for(lambda: any("LAUNCH_ERROR" in line for line in logs), 2.0))
+        self.assertEqual(logs.levels_of("unhandled message"), ["info"])
+        self.assertEqual(statuses, [])
+
+    def test_unhandled_receiver_messages_reach_the_log_at_info(self):
+        client, sock, statuses, _, logs = self.make_client()
+        sock.feed(inbound({"type": "LAUNCH_STATUS", "status": "PENDING", "requestId": 7},
+                          namespace=const.NS_RECEIVER))
+        sock.feed(inbound({"type": "MULTIZONE_STATUS", "devices": []}, namespace=const.NS_RECEIVER))
+        self.assertTrue(wait_for(lambda: len(logs) >= 2, 2.0), "unhandled messages were not logged")
+        self.assertIn("LAUNCH_STATUS", logs[0])
+        self.assertIn("MULTIZONE_STATUS", logs[1])
+        self.assertEqual(logs.levels, ["info", "info"])
+        self.assertEqual(statuses, [])
+
+    def test_receiver_launch_request_completes_from_receiver_status(self):
+        client, sock, statuses, _, _ = self.make_client()
+        app = {"appId": const.DEFAULT_MEDIA_RECEIVER, "sessionId": "session-1",
+               "transportId": "transport-1"}
+        seen = {}
+
+        def responder():
+            if not sock.wait_for_payloads(1, 2.0):
+                return
+            payload = sock.payloads()[0]
+            seen.update(payload)
+            sock.feed(inbound({"type": "RECEIVER_STATUS", "requestId": payload["requestId"],
+                               "status": {"applications": [app]}},
+                              namespace=const.NS_RECEIVER))
+
+        thread = threading.Thread(target=responder)
+        thread.start()
+        reply = client.request(const.RECEIVER_ID, const.NS_RECEIVER,
+                               {"type": "LAUNCH", "appId": const.DEFAULT_MEDIA_RECEIVER}, 2.0)
+        thread.join(2.0)
+        self.assertEqual(seen.get("type"), "LAUNCH")
+        self.assertEqual(seen.get("requestId"), 1)
+        self.assertEqual(reply["type"], "RECEIVER_STATUS")
+        self.assertEqual(len(statuses), 1)
+        self.assertEqual(statuses[0]["status"]["applications"][0]["transportId"], "transport-1")
+
+    def test_receiver_launch_error_reply_is_returned_to_the_caller(self):
+        client, sock, statuses, _, _ = self.make_client()
+
+        def responder():
+            if not sock.wait_for_payloads(1, 2.0):
+                return
+            payload = sock.payloads()[0]
+            sock.feed(inbound({"type": "LAUNCH_ERROR", "reason": "CANCELLED",
+                               "requestId": payload["requestId"]},
+                              namespace=const.NS_RECEIVER))
+
+        thread = threading.Thread(target=responder)
+        thread.start()
+        reply = client.request(const.RECEIVER_ID, const.NS_RECEIVER,
+                               {"type": "LAUNCH", "appId": const.DEFAULT_MEDIA_RECEIVER}, 2.0)
+        thread.join(2.0)
+        self.assertEqual(reply, {"type": "LAUNCH_ERROR", "reason": "CANCELLED", "requestId": 1})
         self.assertEqual(statuses, [])
 
     def test_send_uses_the_envelope_variant(self):

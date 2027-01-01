@@ -40,6 +40,8 @@ class FakeCastClient:
         self.on_log = log
         self.sent = []
         self.requests = []
+        self.request_timeouts = []
+        self._next_request_id = 1
         self.closed = False
         self.connected = False
         self.connect_error = None
@@ -63,21 +65,22 @@ class FakeCastClient:
         if self.closed:
             raise CastError("connection is closed")
         self.sent.append((destination_id, namespace, dict(payload)))
-        if namespace == const.NS_RECEIVER and payload.get("type") == "LAUNCH":
-            if self.report_app_on_launch and self.app is not None:
-                self.emit({"type": "RECEIVER_STATUS", "status": {"applications": [self.app]}})
 
     def request(self, destination_id, namespace, payload, timeout):
         if self.closed:
             raise CastError("connection is closed")
-        self.requests.append((destination_id, namespace, dict(payload)))
+        recorded = dict(payload)
+        recorded["requestId"] = self._next_request_id
+        self._next_request_id += 1
+        self.requests.append((destination_id, namespace, recorded))
+        self.request_timeouts.append(((namespace, payload.get("type")), timeout))
         key = (namespace, payload.get("type"))
-        reply = self.replies.get(key, self._default_reply(key))
+        reply = self.replies[key] if key in self.replies else self._default_reply(key)
         if reply == "silent":
             raise CastError("timed out after %ss waiting for the %s reply" % (timeout, payload.get("type")))
         if isinstance(reply, Exception):
             raise reply
-        if reply is not None and reply.get("type") == "MEDIA_STATUS":
+        if reply is not None and reply.get("type") in ("MEDIA_STATUS", "RECEIVER_STATUS"):
             self.emit(reply)
         return reply
 
@@ -88,7 +91,15 @@ class FakeCastClient:
             return self.default_media_stop_reply
         if key == (const.NS_RECEIVER, "STOP"):
             return self.default_receiver_stop_reply
+        if key == (const.NS_RECEIVER, "LAUNCH"):
+            return self._launch_reply()
         return None
+
+    def _launch_reply(self):
+        """Answer LAUNCH like the Streamer: RECEIVER_STATUS, or a bare LAUNCH_STATUS."""
+        if self.report_app_on_launch and self.app is not None:
+            return {"type": "RECEIVER_STATUS", "status": {"applications": [self.app]}}
+        return {"type": "LAUNCH_STATUS", "status": "PENDING"}
 
     def emit(self, payload):
         if self.on_status is not None:
@@ -118,6 +129,7 @@ class SessionTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmpdir, True)
         self.write_file("first video.mp4")
         self.logs = []
+        self.log_levels = []
         self.clients = []
         self.configure = None
 
@@ -129,6 +141,10 @@ class SessionTest(unittest.TestCase):
 
     def log(self, message, level="info"):
         self.logs.append(message)
+        self.log_levels.append(level)
+
+    def levels_of(self, needle):
+        return [level for message, level in zip(self.logs, self.log_levels) if needle in message]
 
     def factory(self, *args, **kwargs):
         client = FakeCastClient(*args, **kwargs)
@@ -206,6 +222,102 @@ class SessionTest(unittest.TestCase):
                          load["media"]["contentId"])
         self.assertIsNotNone(match, load["media"]["contentId"])
         self.assertEqual(int(match.group(1)), self.port_from_content_id(load))
+
+    def test_launch_goes_through_request_with_a_request_id(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        launches = [item for item in client.requests
+                    if item[1] == const.NS_RECEIVER and item[2].get("type") == "LAUNCH"]
+        self.assertEqual(len(launches), 1)
+        destination_id, _, launch = launches[0]
+        self.assertEqual(destination_id, const.RECEIVER_ID)
+        self.assertEqual(launch["appId"], const.DEFAULT_MEDIA_RECEIVER)
+        self.assertGreater(launch["requestId"], 0)
+        self.assertIn(((const.NS_RECEIVER, "LAUNCH"), const.RECEIVER_STATUS_TIMEOUT),
+                      client.request_timeouts)
+        self.assertEqual([payload for _, _, payload in client.sent
+                          if payload.get("type") == "LAUNCH"], [])
+        load = [item for item in client.requests
+                if item[1] == const.NS_MEDIA and item[2].get("type") == "LOAD"]
+        self.assertEqual(load[0][0], "transport-1")
+        session.stop()
+        self.assertEqual(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")[0]["sessionId"],
+                         "session-1")
+
+    def test_launch_status_reply_waits_for_the_receiver_status(self):
+        self.configure = lambda client: setattr(client, "report_app_on_launch", False)
+        session = self.make_session()
+        results = []
+
+        def run():
+            results.append(session.start("first video.mp4"))
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.assertTrue(wait_for(lambda: self.clients and any(
+            payload.get("type") == "LAUNCH" for _, _, payload in self.clients[0].requests)))
+        client = self.clients[0]
+        client.emit({"type": "RECEIVER_STATUS", "status": {"applications": [client.app]}})
+        thread.join(3.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(results, [None])
+        self.assertEqual(session.status(), {"state": const.STATE_BUFFERING, "file": "first video.mp4"})
+        self.assertEqual(len(client.payloads(namespace=const.NS_MEDIA, kind="LOAD")), 1)
+
+    def test_launch_error_reports_the_reason_without_waiting_out_the_timeout(self):
+        self.configure = lambda client: client.replies.__setitem__(
+            (const.NS_RECEIVER, "LAUNCH"), {"type": "LAUNCH_ERROR", "reason": "CANCELLED"})
+        session = self.make_session()
+        started = time.monotonic()
+        with self.assertRaises(CastError) as context:
+            session.start("first video.mp4")
+        elapsed = time.monotonic() - started
+        self.assertEqual(str(context.exception), "LAUNCH failed: CANCELLED")
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual(session.status(), {"state": const.STATE_FAILED, "file": "first video.mp4"})
+        client = self.clients[0]
+        self.assertTrue(client.closed)
+        self.assert_port_closed(self.port_from_logs())
+        self.assertEqual(client.payloads(namespace=const.NS_RECEIVER, kind="STOP"), [])
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="LOAD"), [])
+        self.assertEqual(self.timing_lines(), ["diop: timing load->playing=none currentTime>0=none"])
+
+    def test_launch_error_without_a_reason_reports_unknown_error(self):
+        self.configure = lambda client: client.replies.__setitem__(
+            (const.NS_RECEIVER, "LAUNCH"), {"type": "LAUNCH_ERROR"})
+        session = self.make_session()
+        with self.assertRaises(CastError) as context:
+            session.start("first video.mp4")
+        self.assertEqual(str(context.exception), "LAUNCH failed: unknown error")
+        self.assertEqual(session.status()["state"], const.STATE_FAILED)
+
+    def test_receiver_status_without_the_app_is_logged_at_info(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        client.emit({"type": "RECEIVER_STATUS",
+                     "status": {"applications": [{"appId": "OTHER"}]}})
+        needle = "diop: RECEIVER_STATUS without %s" % const.DEFAULT_MEDIA_RECEIVER
+        self.assertEqual(self.levels_of(needle), ["info"])
+
+    def test_empty_receiver_status_outside_teardown_is_logged_at_info(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        client.emit({"type": "RECEIVER_STATUS", "status": {"applications": []}})
+        needle = "diop: RECEIVER_STATUS without %s" % const.DEFAULT_MEDIA_RECEIVER
+        self.assertEqual(self.levels_of(needle), ["info"])
+
+    def test_receiver_stop_reply_is_not_logged_at_info(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        session.stop()
+        self.assertEqual(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")[0]["sessionId"],
+                         "session-1")
+        needle = "diop: RECEIVER_STATUS without %s" % const.DEFAULT_MEDIA_RECEIVER
+        self.assertEqual(self.levels_of(needle), ["debug"])
 
     def test_stop_sends_media_stop_then_receiver_stop_and_is_idempotent(self):
         session = self.make_session()
@@ -359,7 +471,7 @@ class SessionTest(unittest.TestCase):
         thread = threading.Thread(target=run)
         thread.start()
         self.assertTrue(wait_for(lambda: self.clients and any(
-            payload.get("type") == "LAUNCH" for _, _, payload in self.clients[0].sent)))
+            payload.get("type") == "LAUNCH" for _, _, payload in self.clients[0].requests)))
         port = self.port_from_logs()
         started = time.monotonic()
         session.stop()

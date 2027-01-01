@@ -260,7 +260,7 @@ class CastClient:
                 slot["payload"] = payload
                 slot["event"].set()
         if not handled:
-            self._log("diop: unhandled message in %s: %s" % (namespace, text), "debug")
+            self._log("diop: unhandled message in %s: %s" % (namespace, text), "info")
 
     def _heartbeat_loop(self):
         while not self._stop_event.wait(const.HEARTBEAT_INTERVAL):
