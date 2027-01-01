@@ -13,19 +13,19 @@ down before the TV can fetch the file. Resolve the player state of a `MEDIA_STAT
 
 ## Current State
 
-- `plugin.video.diop/resources/lib/session.py:309-338` (`_handle_media_state`): `player_state =
+- `plugin.video.diop/resources/lib/session.py:312-339` (`_handle_media_state`): `player_state =
   status.get("playerState")`; any `"IDLE"` logs `diop: media idle reason=%s`, sets `_idle_event`,
   moves the session to `stopping` and runs `_teardown_async(IDLE, ..., send_receiver_stop=True)`.
   `extendedStatus` is never looked at.
-- `plugin.video.diop/resources/lib/cast.py:235-263` (`_dispatch`): every `MEDIA_STATUS` reaches
+- `plugin.video.diop/resources/lib/cast.py:221-263` (`_dispatch`): every `MEDIA_STATUS` reaches
   `on_status`, including the reply to `LOAD`, so the Streamer's `IDLE`-plus-`extendedStatus:
-  LOADING` reply drives the state machine inside `CastSession._run_start` right after the `LOAD`
-  `request()` returns. An empty `MEDIA_STATUS` (`status: []`, `requestId: 0`) carries no status
-  entries and is already a no-op in `_handle_media_status`.
-- `tools/cast_probe.py:93-103` (`Probe.on_status`) reads `status.get("playerState")` the same way
+  LOADING` reply reaches `on_status` and drives the state machine in the reader thread before the
+  `LOAD` `request()` returns. An empty `MEDIA_STATUS` (`status: []`, `requestId: 0`) carries no
+  status entries and is already a no-op in `_handle_media_status`.
+- `tools/cast_probe.py:73-103` (`Probe.on_status`) reads `status.get("playerState")` the same way
   and sets `self.idle` on any `IDLE`, so the probe exits the run loop and tears the cast down
   immediately too.
-- `plugin.video.diop/resources/lib/const.py:65-69` already hosts a payload helper
+- `plugin.video.diop/resources/lib/const.py:72-75` already hosts a payload helper
   (`content_type_for`) shared by the add-on and the probe.
 - Measured on the Streamer (issue #19, `docs/cast-notes.md`): the `LOAD` reply arrives ~450 ms
   after `LOAD` with `mediaSessionId 1`, `currentItemId 1`, `playerState "IDLE"`, `currentTime 0`,
@@ -92,9 +92,10 @@ which is what `docs/cast-notes.md`'s measurement sections are waiting for.
    `info` log line for an ignored `IDLE`.
 3. `tools/cast_probe.py`: use the helper in `Probe.on_status`, with the same log line.
 4. `tests/test_session.py`: add the regression and rule tests listed in Testing Strategy.
-5. `docs/cast-notes.md`: record the measured `LOAD` reply quirk and where diop resolves it.
-6. Run `python3 -m unittest discover -s tests -v` from the repo root.
-7. Cast a real video to the Streamer with the fixed code (Manual Verification) before calling the
+5. `tests/test_cast_probe.py`: add the probe `on_status` tests listed in Testing Strategy.
+6. `docs/cast-notes.md`: record the measured `LOAD` reply quirk and where diop resolves it.
+7. Run `python3 -m unittest discover -s tests -v` from the repo root.
+8. Cast a real video to the Streamer with the fixed code (Manual Verification) before calling the
    fix working.
 
 ## Files to Modify
@@ -103,6 +104,7 @@ which is what `docs/cast-notes.md`'s measurement sections are waiting for.
 - `plugin.video.diop/resources/lib/session.py`
 - `tools/cast_probe.py`
 - `tests/test_session.py`
+- `tests/test_cast_probe.py`
 - `docs/cast-notes.md`
 
 ## Trade-offs
@@ -148,11 +150,14 @@ Automated, run from the repo root with `python3 -m unittest discover -s tests -v
     (guards against ignoring a real end).
   - `IDLE` with `idleReason "FINISHED"` and a stale `extendedStatus.playerState "PLAYING"` still
     tears down.
-  - An ignored `IDLE` does not set the stop-wait idle event: `session.stop()` after it still sends
-    media `STOP` then receiver `STOP` and ends `idle` (covered by the regression test's teardown
-    half; no separate test).
+  - An ignored `IDLE` does not set the stop-wait idle event: the regression test asserts
+    `session._idle_event.is_set() is False` after the ignored `IDLE`, and a `session.stop()` after
+    an ignored `IDLE` still sends media `STOP` then receiver `STOP` and ends `idle`, asserted
+    explicitly in a second session in that same test.
   - Existing start/stop/abort tests continue to pass unchanged.
-- `tools/cast_probe.py` has no unit tests today (it is a live diagnostic); its live check is manual.
+- `tests/test_cast_probe.py`: builds `Probe("192.168.2.157", "Big.Eyes.2014.mp4")` and calls
+  `on_status` with the issue's `IDLE` + `extendedStatus LOADING` entry, asserting `probe.idle` stays
+  clear, and with a terminal `IDLE`/`idleReason "FINISHED"` entry, asserting `probe.idle` is set.
 
 ## Manual Verification
 
@@ -167,8 +172,8 @@ is run from WSL on the Windows box, where `192.168.2.157` is reachable and the l
    a `timing load->playing=<ms>` line, the film actually appearing on the TV, and no `stopping`
    right after `LOAD`. Not automated: needs the physical Streamer and the film file.
 2. **Probe end to end** — `python3 tools/cast_probe.py 192.168.2.157 /mnt/g/Films/Big.Eyes.2014.mp4`.
-   Expected: the ignored-`IDLE` line, then `LOAD acknowledged` and playback on the TV until
-   Ctrl-C. Not automated: same device requirement.
+   Expected: `LOAD acknowledged` and playback on the TV until Ctrl-C. Not automated: same device
+   requirement.
 3. **Kodi add-on** — copy the updated `plugin.video.diop` into
    `/mnt/c/Users/mades/AppData/Roaming/Kodi/addons/`, restart Kodi, cast the film from Video
    add-ons → Diop. Expected: playback on the TV and `kodi.log` showing the `ignoring media IDLE`
