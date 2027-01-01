@@ -204,3 +204,138 @@ then `idle` on stop.
 
 - Bare `CONNECT` payload:
 - Minimal envelope (`protocol_version` and `payload_type` omitted):
+
+## Spike: minimal UPnP MediaRenderer on Kodi (issue #24)
+
+Question: does Kodi's own `CUPnPPlayer` pick up a throwaway UPnP MediaRenderer and play through it,
+so a diop add-on could keep Kodi-side player state without the video passing through Kodi
+(issue #23)? Measured with a scratch Python script (no add-on code, not in the repo): SSDP responder
+(M-SEARCH answers + `ssdp:alive` every 20 s, uuid `5d10f24a-…`), device description
+`urn:schemas-upnp-org:device:MediaRenderer:1` named `Diop (living-room TV)` with
+`AVTransport:1` / `ConnectionManager:1` / `RenderingControl:1`, their SCPDs, SOAP control
+(`/ctrl/<service>`) and GENA (`/evt/<service>`), served on `http://192.168.2.142:9199`; the script
+logs every request (SSDP, HTTP, SOAP, GENA) and, when wired, runs `CastSession` (repo 0.2.0 lib)
+on AVTransport `Play`. Fixtures in a scratch library dir, Kodi 21.3.0 (`20251031-a3a448d26b`) and
+Kodi 22.0-RC2 (`20261203-04f6b7b008`, the Piers nightly), both on `192.168.2.142`, TV
+`192.168.2.157`.
+
+### Verdict
+
+**Pass** on both Kodi versions: the renderer is discovered and listed as a player, a
+`playercorefactory.xml` rule routes a video path to it, and `Play` → diop `CastSession` puts the
+file on the TV while Kodi keeps a real (remote) player: `Player.GetActivePlayers` reports
+`playertype: "remote"`, `Player.GetProperties` (time, totaltime, percentage, speed) and
+`Player.GetItem` (what `xbmc.Player().getPlayingFile()` returns) are live and follow the cast,
+and pause/seek/stop work from both sides. Two limits are recorded below: no on-screen Kodi
+OSD/scrubber (the GUI stays on the Home window), and Omega needs the renderer's GENA eventing.
+
+### Discovery and subscription
+
+- Kodi 21.3 never sends M-SEARCH. It learns the renderer from the periodic `NOTIFY * HTTP/1.1` +
+  `NTS: ssdp:alive` multicast (`239.255.255.250:1900`, one per NT: `upnp:rootdevice`,
+  `uuid:<uuid>`, the device type and each service type): `GET /dd.xml` and the three SCPDs within
+  ~0.1 s, `SUBSCRIBE` to `AVTransport`, `ConnectionManager` and `RenderingControl`
+  (`CALLBACK: <http://192.168.2.142:1544/<uuid>/urn:upnp-org:serviceId:<Service>>>`,
+  `TIMEOUT: Second-1800`), and `200 OK` on the initial `NOTIFY` the renderer posts to that URL
+  (`SID`, `SEQ: 0`, `upnp:event` / `upnp:propchange`). The renderer's subscription path must
+  match `/<uuid>/<serviceId>` — Platinum rejects anything else.
+- Kodi 21.3 never calls `ConnectionManager.GetProtocolInfo` (confirms xbmc#29239): `SinkProtocolInfo`
+  is populated only by the `ConnectionManager` initial `NOTIFY` property. Our sink list was
+  `http-get:*:video/mp4:*`, `…:video/x-matroska:*`, `…:video/webm:*`, `…:audio/mpeg:*` and the like —
+  the 4th field `*` is what `PLT_ProtocolInfo::Match` needs to match Kodi's
+  `http-get:*:video/mp4:DLNA.ORG_PN=…;DLNA.ORG_OP=01;…` resource. The router (`192.168.2.1`) did
+  call `GetProtocolInfo`; Kodi 21.3 did not.
+- Kodi 22.0-RC2 sends `M-SEARCH` (`ST: upnp:rootdevice`, ephemeral source port, answered unicast),
+  also reacts to `ssdp:alive`, calls `ConnectionManager.GetProtocolInfo` (the xbmc#29239 fix, so
+  GENA is no longer needed for `SinkProtocolInfo`) and still subscribes to all three services.
+- Both versions need all three services (`AVTransport`, `ConnectionManager`, `RenderingControl`) or
+  `PLT_MediaController::OnDeviceAdded` drops the device. The player is registered with the
+  friendly name: kodi.log `CPlayerCoreConfig::<ctor>: created player Diop (living-room TV)`
+  (preceded by `CPlayerCoreFactory::GetPlayer(Diop (living-room TV)): no such player`).
+- With `<playercorefactory><rules name="diop-spike"><rule name="diop upnp renderer" video="true"
+  filename="…" player="Diop (living-room TV)"/></rules></playercorefactory>` Kodi logs
+  `CPlayerSelectionRule::GetPlayers: adding player: Diop (living-room TV) for rule: diop upnp
+  renderer` and plays the item through the renderer with no GUI dialog (rule names are matched
+  against the discovered remote players at selection time).
+
+### Play sequence (Kodi 21.3 and 22.0-RC2)
+
+AVTransport SOAP actions on the renderer, in order: `GetTransportInfo` (state `NO_MEDIA_PRESENT`) →
+`SetAVTransportURI` → `Play` → `GetTransportInfo` + `GetPositionInfo` every ~500 ms back-to-back
+(`CUPnPPlayer::UpdatePositionInfo`, no coalescing), `GetMediaInfo` once, `SetVolume Master 100`
+once (volume sync), and `Stop` three times on close. Never `GetDeviceCapabilities`,
+`GetTransportSettings`, `Seek`/`Pause` unless the user does them.
+
+- `SetAVTransportURI` carries `CurrentURI` = the resource Kodi's own UPnP server picked, e.g.
+  `http://172.24.80.1:2004/%25/<32hex>/diop-spike-long.mp4` (21.3) and
+  `http://192.168.2.142:1025/%25/<32hex>/diop-spike-long.mp4` (22, its UPnP server port 1025 in a
+  fresh profile), and `CurrentURIMetaData` = a DIDL-Lite document whose `<item id>` is the base64
+  of the local file path, `<dc:title>` the file stem (`diop-spike-long`, no extension), and two
+  `<res protocolInfo="http-get:*:video/mp4:DLNA.ORG_PN=MPEG4_P2_SP_AAC;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=0150…">`
+  entries (one per local interface). The file name is the one thing worth reading
+  (`CurrentURI` path basename, or `<dc:title>` + the extension); do not depend on the URL being
+  reachable from elsewhere: it points at Kodi's UPnP server and can name the WSL vEthernet
+  address (`172.24.80.1`).
+- `Play` (`Speed 1`) is the trigger: the renderer ran `CastSession.start()` on the resolved
+  library file. States `idle -> connecting -> launching -> loading -> buffering -> playing`,
+  `GET /<token>/diop-spike-long.mp4 HTTP/1.1 206` from `192.168.2.157` at +700 ms,
+  `diop: timing load->playing=797ms currentTime>0=2297ms` (21.3) and `load->playing=843ms
+  currentTime>0=2313ms` (22). While the cast starts, the renderer answers
+  `CurrentTransportState=TRANSITIONING`, which Kodi's `PlayFile` loop waits on (up to its 10 s
+  timeout) — that is how a remux fits in.
+- Kodi-side player state while playing: `Player.GetActivePlayers` →
+  `[{"playerid":1,"playertype":"remote","type":"video"}]`; `Player.GetProperties` →
+  `totaltime` 60 s (from the renderer's `GetPositionInfo.TrackDuration`), `time` and `percentage`
+  advancing (`1.67 %` → `3.33 %` → …), `speed` 1; `Player.GetItem.file` = the local file path —
+  the same string `xbmc.Player().getPlayingFile()` returns.
+- No OSD and no scrubber: Kodi never leaves the Home window (`GUI.GetProperties` currentwindow
+  `10000` `Home`, `VideoOSD` never initialised, the `osd` action shows nothing); the skin only
+  renders its "now playing" header label (Kodi screenshot shows `▶ diop-spike-long.mp4`). Yatse's
+  JSON-RPC transport state works; the on-screen seek bar does not exist for the remote player.
+
+### Pause, seek, stop from both sides
+
+- Kodi → renderer: `Player.PlayPause` → `Pause` → media `PAUSE` → `MEDIA_STATUS` `PAUSED`
+  (`currentTime 0.768`) → `Player.GetProperties.speed` 0. Resume → `Play` → media `PLAY` → speed 1.
+  `Player.Seek {"seconds": 30}` is a *relative* seek in Kodi's JSON-RPC: at 3 s it sent
+  `Seek Unit=REL_TIME Target=0:00:33.000` → media `SEEK currentTime 33` → `time` 34 s,
+  `percentage 56.67`. `Player.Stop` → `Stop` → `CastSession.stop()` → `IDLE`/`CANCELLED` → the
+  receiver `STOP`, then the Kodi player closes.
+- Cast → Kodi: pausing/resuming the cast session (injected on the `CastSession`) flips the
+  renderer's transport state to `PAUSED_PLAYBACK`/`PLAYING`; `CUPnPPlayer::Process` follows within
+  ~0.4 s (`Player.GetProperties.speed` 0/1, `CDataCacheCore` speed). A cast-side stop (media
+  `IDLE`/`CANCELLED`, or `FINISHED` at the end) sets `STOPPED`, which makes `CUPnPPlayer` log
+  `Transport state flagged as STOPPED. Triggering OnPlayBackEnded.` and close the player
+  (`GetActivePlayers` empty).
+- A `Play` while the transport is `PAUSED_PLAYBACK` must resume the running cast, not start a new
+  one: restarting it closes the live cast's client (`diop: cast failed: connection closed`).
+
+### MKV remux and refused files through the renderer
+
+- MKV: `Play` blocks on the remux (`diop: remuxing diop-spike-test.mkv (video=h264, audio=ac3) to
+  %TEMP%\diop-remux-…\diop-spike-test.mp4`, `remux finished in 0.1s`), transport `TRANSITIONING`
+  meanwhile, then `PLAYING`; the TV fetched the remuxed `.mp4` (`206`), Kodi showed `totaltime`
+  20 s and advancing time. A remux longer than Kodi's 10 s `PlayFile` wait would fail the play.
+- Refused file (DTS audio, ASS subtitle): `Play` answers SOAP fault 701 `Transition not
+  available`. Kodi logs `CUPnPPlayerController: OnPlayResult failed`, `PlayFile(…): failed to start
+  playback`, `OpenFile(…): failed to open file`, shows a `DialogNotification` ("Playback failed…"
+  toast), stays with an empty player list; the renderer also posted the diop message through
+  `GUI.ShowNotification` (`Diop` / `cannot cast diop-spike-dts.mkv: audio codec DTS is not
+  supported by the TV and diop does not transcode (…)`).
+- Pitfall: after a failed `Play`, leaving `CurrentTransportStatus=ERROR_OCCURED` makes the next
+  `PlayFile` fail in `GetTransportInfo` (`OnGetTransportInfoResult failed` → `OpenFile(…): failed to
+  open file`), because Kodi copies the transport info and stops on `STOPPED` + `ERROR_OCCURED`.
+  `SetAVTransportURI` has to reset the status to `OK`. (Platinum validates SOAP argument values
+  against the SCPD's `allowedValueList`, so spellings there have to match what is returned.)
+
+### Kodi 22 nightly: how to run it without touching the 21.3 profile
+
+The Windows installer (`KodiSetup-…-Piers-x64.exe`, 75 MB) extracts with 7-Zip into a scratch
+dir; run `kodi.exe -p` so the profile lives in `<app dir>/portable_data/userdata`. Seeding
+`portable_data/userdata/guisettings.xml` (`services.upnp*`, `services.webserver`,
+`debug.showloginfo`) before the first start works. Running the nightly *without* `-p` against the
+shared profile is destructive: it upgrades `guisettings.xml` to schema v4 (Kodi 21.3 then logs
+`CSettings: unable to load settings … creating new default settings` and resets every setting)
+and updates add-ons in the profile to 22-only versions (`peripheral.joystick 22.1.1`,
+`script.globalsearch 9.2.1`, `metadata.tvshows.themoviedb.org.python 2.0.11` requiring
+`xbmc.python 3.0.1`).
