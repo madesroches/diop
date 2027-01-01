@@ -17,9 +17,9 @@ handling, Kodi player state/Yatse, context menu, subtitles, automatic casting, m
 The repository is documentation only: `README.md`, `docs/design.md`, `docs/archive/design-iroh.md`,
 `LICENSE`. There is no add-on, no code, no tests, no `tasks/` precedent. `docs/design.md` already
 settles the choices this PoC implements: the Streamer's Cast receiver over `:8009`, add-on id
-`plugin.video.diop`, Kodi 21+, pure stdlib, a threaded LAN HTTP server with Range support serving
-only the file being cast, the `CastMessage` envelope in a few lines of protobuf wire format, the
-Default Media Receiver `CC1AD845`, and device `192.168.2.157` ("Salle de séjour").
+`plugin.video.diop`, Kodi 21+, pure stdlib, the `CastMessage` envelope in a few lines of protobuf
+wire format, the Default Media Receiver `CC1AD845`, and device `192.168.2.157` ("Salle de
+séjour"). Its Media server open question is still open and this PoC settles it.
 
 ## Design
 
@@ -36,12 +36,12 @@ A single add-on may declare both extension points.
 
 The plugin talks to the service over a loopback-only HTTP control server that the service starts
 on `127.0.0.1:0`; the port is written to
-`special://profile/addon_data/plugin.video.diop/control.json` (`{"port": N, "pid": P}`) and removed
+`special://profile/addon_data/plugin.video.diop/control.json` (`{"port": N}`) and removed
 on clean shutdown. The plugin calls it with `urllib.request`:
 
 | Endpoint | Body | Response |
 |---|---|---|
-| `POST /cast` | `{"file": "<name inside library dir>"}` | returns once Cast `LOAD` is acknowledged or fails (`ok`, `error`); blocks up to 30 s (5 s connect + 10 s `RECEIVER_STATUS` + 15 s `MEDIA_STATUS`) |
+| `POST /cast` | `{"file": "<name inside library dir>"}` | returns once Cast `LOAD` is acknowledged or fails (`ok`, `error`); blocks up to 45 s (5 s stop of an active session + 5 s connect + 10 s `RECEIVER_STATUS` + 15 s `MEDIA_STATUS`) |
 | `POST /stop` | — | `{"ok": true}` |
 | `GET /status` | — | `{"state": "...", "file": "..." \| null}` |
 
@@ -139,9 +139,12 @@ closes the socket.
 
 ### Session (`lib/session.py`)
 
-`CastSession` owns one cast from request to teardown; `SessionManager` holds a lock and the single
-active session. States: `idle → connecting → launching → loading → playing/buffering/paused →
-stopping → idle`, plus `failed`.
+`CastSession` owns one cast from request to teardown; it takes `library_dir`, `device_host` and
+`bind_host` as plain arguments and does not import `kodi`. `SessionManager` holds a lock and the
+single active session; the lock is held only while reading or swapping the active-session
+reference, never across the network waits in `start()`/`stop()`. States:
+`idle → connecting → launching → loading → playing/buffering/paused → stopping → idle`, plus
+`failed`.
 
 `start(file_name)`:
 
@@ -185,9 +188,9 @@ happens on the control server's threads; every session exception is caught and l
 kills the service.
 
 `lib/control.py` holds both sides: the `ThreadingHTTPServer` on `127.0.0.1:0` with the endpoints in
-the table above, and the client helpers `cast_file(path, name)`, `stop_cast()`, `status()` that
-read `control.json` and issue the request with `urllib.request` (timeouts: 35 s for `/cast`, 10 s
-for `/stop`, 5 s for `/status`).
+the table above, and the client helpers `cast_file(path, name)`, `stop_cast()`, `status()`, each
+taking the `control.json` path as a plain argument, that read that file and issue the request
+with `urllib.request` (timeouts: 60 s for `/cast`, 10 s for `/stop`, 5 s for `/status`).
 
 ### Settings (`resources/settings.xml`)
 
@@ -202,7 +205,11 @@ The service re-reads settings on each `/cast`, so setting changes need no Kodi r
 
 The only `lib` module importing `xbmc*` (settings, log, notification, addon-data path,
 `xbmc.sleep`), so every other `lib` module imports with plain Python 3 and the tests run outside
-Kodi with fakes injected. The entry-point scripts import `xbmcplugin`/`xbmcgui`/`xbmc` directly.
+Kodi with fakes injected. Only `default.py` and `service.py` call it: they read the settings and
+the add-on-data path and pass the settings values (`library_dir`, `device_host`, `bind_host`) and
+the `control.json` path into `SessionManager`, `CastSession` and the control helpers as plain
+arguments, so no other `lib` module imports `kodi`. The entry-point scripts import
+`xbmcplugin`/`xbmcgui`/`xbmc` directly.
 
 ### Probe tool for the cheap experiments (`tools/cast_probe.py`)
 
@@ -269,8 +276,11 @@ docs/cast-notes.md
 
 ### Phase 3 — Kodi entry points and control plane
 10. `resources/lib/control.py`: control server + client helpers.
-11. `service.py`: startup, control server, `Monitor().waitForAbort()`, teardown.
-12. `default.py`: `list`, `play`, `stop` modes.
+11. `service.py`: insert `os.path.join(os.path.dirname(__file__), "resources", "lib")` at the
+    front of `sys.path` before importing any `lib` module; startup (read settings through `kodi`),
+    control server, `Monitor().waitForAbort()`, teardown.
+12. `default.py`: the same `sys.path` insert before importing any `lib` module; `list`, `play`,
+    `stop` modes.
 
 ### Phase 4 — probe tool, tests, docs
 13. Make the `lib` modules importable outside Kodi: each `tests/test_*.py` and `tools/cast_probe.py`
@@ -283,7 +293,8 @@ docs/cast-notes.md
     fields, message shapes) and placeholder sections for the measurements and experiment answers
     to be filled during Manual Verification; update `README.md` Status with the add-on and how to
     install it (symlink `plugin.video.diop` into Kodi's add-ons directory, enable it, restart
-    Kodi); update `docs/design.md` where this PoC settles an open question or contradicts a note.
+    Kodi); update `docs/design.md` where this PoC settles an open question (including removing the
+    Media server open question) or contradicts a note.
 
 ## Files to Modify
 
@@ -310,21 +321,20 @@ docs/cast-notes.md
   multi-homed machine through the `bind_host` override.
 - **One active cast, fresh server/token per cast, closed at session end**: satisfies "serves only
   the file being cast" and makes stale sessions impossible; multiple TVs are deferred.
-- **Listing only the extensions the Default Media Receiver documents** (`.mp4 .m4v .webm .ts
-  .mov`): MKV and other files are hidden until remux exists; the probe tool covers the MKV/HEVC
-  experiment without widening the listing.
+- **Listing only the extensions the Default Media Receiver documents, plus `.mov`** (`.mp4 .m4v
+  .webm .ts .mov`, where `.mov` is an unverified MP4-family guess): MKV and other files are hidden
+  until remux exists; the probe tool covers the MKV/HEVC experiment without widening the listing.
 - **stdlib `unittest` instead of pytest** (not installed here, and no dev dependency is wanted):
   the `lib` modules take injected dependencies and avoid `xbmc` imports so tests run with plain
   `python3`.
-- **No UI mockups**: the only visual surface is a Kodi directory listing of plain `ListItem`s plus
-  notifications; there is no layout to choose.
 
 ## Documentation
 
 - `docs/cast-notes.md` (new): namespaces, envelope fields, `CONNECT`/`LAUNCH`/`LOAD`/`MEDIA_STATUS`
   shapes, observed `MEDIA_STATUS` payloads, latencies, MKV/HEVC answer, envelope-field answer.
 - `README.md`: Status — PoC add-on exists; how to install and configure it.
-- `docs/design.md`: resolve the MKV/HEVC open question with the experiment's answer; note the
+- `docs/design.md`: resolve the MKV/HEVC open question with the experiment's answer; remove the
+  Media server open question (the add-on's own HTTP server is what this PoC builds); note the
   service+plugin split under Topology/Target and toolchain if the implementation settles it there.
 
 ## Testing Strategy
@@ -368,8 +378,8 @@ Not automated (needs the real Streamer and the LAN), see Manual Verification.
    third while the second is still playing. Expected: both play from the start with no error and
    the second stops when the third starts. Not automated: same device dependency.
 4. **Stop.** While playing, pick "Stop casting". Expected: playback stops, the TV returns to
-   idle, `curl http://127.0.0.1:<port>/status` reports idle, and the media server port no longer
-   accepts connections. Not automated: same device dependency.
+   idle, and `curl http://127.0.0.1:<port>/status` reports idle. Not automated: same device
+   dependency.
 5. **Record receiver notes.** From kodi.log's `diop:` lines copy the `MEDIA_STATUS` payloads, the
    `idleReason` values and the timing lines into `docs/cast-notes.md`. Not automated: the content
    is an observation the issue asks the human to write down.
