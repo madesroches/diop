@@ -51,15 +51,19 @@ code generation.
     `/status`) and the plugin's client helpers (`cast_file`, `stop_cast`).
   - `resources/lib/library.py` — library listing, extension filter, file-name validation.
   - `resources/lib/kodi.py` — the only module that imports `xbmc*`.
-  - Dependencies: `default.py` and `service.py` use `kodi.py`, `control.py`, `library.py`,
-    `session.py`; `session.py` uses `cast.py`, `media_server.py`, `library.py`, `const.py`;
-    `cast.py` uses `proto.py`, `const.py`; `media_server.py`, `control.py` and `library.py` use
-    `const.py` only. Everything except `kodi.py` and the two entry points is `xbmc`-free.
+  - Dependencies: `default.py` uses `kodi.py`, `control.py`, `library.py`; `service.py` uses
+    `kodi.py`, `control.py`, `session.py`; `session.py` uses `cast.py`, `media_server.py`,
+    `library.py`, `const.py`; `cast.py` uses `proto.py`, `const.py`; `media_server.py`,
+    `control.py` and `library.py` use `const.py` only. Everything except `kodi.py` and the two
+    entry points is `xbmc`-free.
 - `repository.diop/` — the Kodi repository add-on that points Kodi at the GitHub Pages site; built
   like any add-on, but kept out of `addons.xml` (its zip is linked from `index.html`).
 - `tools/` — standalone stdlib scripts, **not** shipped in the add-on zip: `build_repo.py`,
   `check_release.py`, `cast_probe.py`.
-- `tests/` — stdlib `unittest`, one `test_<module>.py` per `resources/lib` or `tools` module.
+- `tests/` — stdlib `unittest` modules covering the `resources/lib` and `tools` code, named
+  after the module under test or, where that reads better, after the behaviour or feature
+  (e.g. `test_range_server.py` covers `media_server.py`, `test_repo_build.py` covers
+  `build_repo.py`).
 - `docs/` — `design.md` (design, prior art, open questions), `cast-notes.md` (measured receiver
   facts, experiment placeholders), `archive/` (superseded iroh design; do not build against it).
 - `tasks/`, `tasks/completed/` — design plans `<slug>_plan.md`; completed ones are moved to

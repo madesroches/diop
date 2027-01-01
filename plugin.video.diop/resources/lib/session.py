@@ -318,7 +318,7 @@ class CastSession:
         current_time = status.get("currentTime") or 0
         with self._lock:
             state = self._state
-        if reported_state == "IDLE" and player_state != "IDLE":
+        if player_state != reported_state:
             self._log("diop: ignoring media IDLE: extendedStatus playerState=%s" % player_state)
         if player_state == "IDLE":
             reason = status.get("idleReason")
