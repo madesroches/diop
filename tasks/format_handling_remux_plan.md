@@ -176,7 +176,9 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   `Prepared(destination, "video/mp4", temp dir)`.
 
 `<name>` in every refusal and in the prefix `prepare` adds to a remux failure is
-`os.path.basename(path)`, so a notification never carries the library directory.
+`os.path.basename(path)`, so diop's own text never carries the library directory; the one
+exception is `cannot cast <name>: <ffmpeg's own error line>`, where ffmpeg quotes the input path
+itself.
 
 ### Session integration (`session.py`)
 
@@ -312,7 +314,7 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   subtitles (an `.mp4` with `mov_text`, a `.ts` with DVB/teletext), and this change carries no
   subtitle track at all (`-sn` drops them in the remux); subtitle sidecars (SRT→WebVTT) and
   transcoding stay deferred.
-- Implementation: when ffprobe or ffmpeg exits non-zero with empty stderr the message falls back to `ffprobe exited with status N` / `ffmpeg exited with status N` rather than an empty reason (the plan pinned only the last-stderr-line case), and `probe_streams` rejects a JSON report that is not an object with a `FormatError` so `classify` keeps its never-raises promise.
+- Implementation: when ffprobe or ffmpeg exits non-zero with empty stderr the message falls back to `ffprobe exited with status N` / `ffmpeg exited with status N` rather than an empty reason (the plan pinned only the last-stderr-line case), and `probe_streams` rejects a JSON report that is not an object with a `FormatError` so `classify` keeps its never-raises promise. Further departures from the pinned specs: both the ffprobe and the ffmpeg subprocess calls also pass `encoding="utf-8", errors="replace"` so a UTF-8 file name in ffprobe's JSON or ffmpeg's stderr decodes the same under any locale (`tests/test_format.py` pins those kwargs), and the unsupported-file-type refusal's extension list is derived from `const.LIBRARY_EXTENSIONS` (sorted, so it reads `.m4v, .mkv, .mov, .mp4, .ts and .webm`) instead of the literal list pinned above, so listing and the refusal share one accepted set. An exception other than `TimeoutExpired` escaping `process.communicate` in `remux` stops ffmpeg first and becomes `FormatError("ffmpeg failed while remuxing: <error>")`, so `prepare` reports a readable refusal and removes the temp dir only once ffmpeg is gone.
 
 ## Documentation
 

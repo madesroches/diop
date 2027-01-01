@@ -80,11 +80,13 @@ class FakeRun:
 class FakeProcess:
     """Stands in for a Popen in remux."""
 
-    def __init__(self, returncode=0, stderr="", timeout_times=0, wait_hangs=False):
+    def __init__(self, returncode=0, stderr="", timeout_times=0, wait_hangs=False,
+                 communicate_error=None):
         self.returncode = returncode
         self.stderr = stderr
         self.timeout_times = timeout_times
         self.wait_hangs = wait_hangs
+        self.communicate_error = communicate_error
         self.communicate_timeouts = []
         self.waits = []
         self.terminated = False
@@ -92,6 +94,8 @@ class FakeProcess:
 
     def communicate(self, timeout=None):
         self.communicate_timeouts.append(timeout)
+        if self.communicate_error is not None:
+            raise self.communicate_error
         if self.timeout_times > 0:
             self.timeout_times -= 1
             raise subprocess.TimeoutExpired("ffmpeg", timeout)
@@ -224,6 +228,20 @@ class ClassifyTest(unittest.TestCase):
         plan = self.classify("film.mkv", [video(0, "h264"), audio(1, "ac3"),
                                           subtitle(2, "dvd_subtitle")])
         self.assertIn("subtitle codec VobSub is not supported", plan.reason)
+
+    def test_a_stream_without_a_codec_name_is_refused_as_unknown(self):
+        # ffprobe omits codec_name for a stream whose codec it cannot identify.
+        unidentified = {"index": 0, "codec_type": "video"}
+        plan = self.classify("film.mkv", [unidentified, audio(1, "ac3")])
+        self.assertEqual(plan.action, format.REFUSE)
+        self.assertEqual(plan.reason,
+                         "cannot cast film.mkv: video codec unknown is not decoded by the TV "
+                         "(H.264, HEVC, VP9, VP8 and AV1 are)")
+
+    def test_an_empty_codec_name_is_labelled_unknown(self):
+        self.assertEqual(format.codec_label(None), "unknown")
+        self.assertEqual(format.codec_label(""), "unknown")
+        self.assertEqual(format.codec_label("h264"), "H.264")
 
     def test_ffprobe_missing_falls_back_to_the_extension(self):
         error = FormatError("ffprobe was not found (looked for ffprobe); install ffmpeg or set "
@@ -482,6 +500,16 @@ class RemuxTest(unittest.TestCase):
         self.assertEqual(len(process.communicate_timeouts), 4)
         self.assertFalse(process.terminated)
 
+    def test_a_failing_communicate_stops_ffmpeg_and_raises(self):
+        process = FakeProcess(communicate_error=OSError(5, "Input/output error"))
+        popen = FakePopen(process)
+        with self.assertRaises(FormatError) as context:
+            format.remux(remux_plan(), "/tmp/out.mp4", popen=popen)
+        self.assertEqual(str(context.exception),
+                         "ffmpeg failed while remuxing: [Errno 5] Input/output error")
+        self.assertTrue(process.terminated)
+        self.assertEqual(process.waits, [format.KILL_TIMEOUT])
+
 
 class PrepareTest(unittest.TestCase):
     def setUp(self):
@@ -540,6 +568,19 @@ class PrepareTest(unittest.TestCase):
                            should_abort=lambda: True)
         self.assertEqual(str(context.exception),
                          "cannot cast film.mkv: cast aborted while remuxing")
+        self.assertFalse(os.path.exists(os.path.dirname(popen.argv[-1])))
+        self.assertEqual(self.leftovers(), before)
+
+    def test_a_failing_communicate_removes_the_temp_dir_after_stopping_ffmpeg(self):
+        popen = FakePopen(FakeProcess(communicate_error=OSError(5, "Input/output error")))
+        before = self.leftovers()
+        with self.assertRaises(FormatError) as context:
+            format.prepare(os.path.join(LIBRARY, "film.mkv"),
+                           probe=FakeProbe([video(0, "h264"), audio(1, "ac3")]), popen=popen)
+        self.assertEqual(str(context.exception),
+                         "cannot cast film.mkv: ffmpeg failed while remuxing: "
+                         "[Errno 5] Input/output error")
+        self.assertTrue(popen.process.terminated)
         self.assertFalse(os.path.exists(os.path.dirname(popen.argv[-1])))
         self.assertEqual(self.leftovers(), before)
 

@@ -6,10 +6,10 @@ Cast video from Kodi to a Google TV Streamer over the local network, with no ser
 
 Pre-alpha. A proof-of-concept add-on, `plugin.video.diop`, lists the video files of one directory
 and casts the chosen file to the Google TV Streamer's built-in Default Media Receiver over the
-home LAN. MP4/WebM/MP2T files are cast as-is, MKV files are remuxed to MP4 with ffmpeg on the
-library machine, and files the receiver cannot play (DTS-only audio, an MKV whose subtitles are
-only PGS/VobSub/ASS, other video codecs) are refused with a message naming the codec. No
-discovery, no player state yet.
+home LAN. MP4-family (MP4/M4V/MOV), WebM and MP2T files are cast as-is, MKV files are remuxed to
+MP4 with ffmpeg on the library machine, and files the receiver cannot play (DTS-only audio, an
+MKV whose subtitles are only PGS/VobSub/ASS, other video codecs) are refused with a message
+naming the codec. No discovery, no player state yet.
 The design lives in [docs/design.md](docs/design.md); the Cast protocol facts and the open
 experiments are in [docs/cast-notes.md](docs/cast-notes.md).
 
@@ -19,7 +19,8 @@ Requirements: Kodi 21+ on the machine that holds the library, and a Google TV St
 LAN. Pure Python standard library, nothing to compile. Remuxing MKV needs `ffmpeg` and its
 sibling `ffprobe` on the library machine (never vendored into the add-on): install them so they
 are on `PATH`, or set `ffmpeg_path` to the `ffmpeg` executable (`ffprobe` is taken from the same
-directory). Without `ffprobe` the add-on still casts MP4/WebM/MP2T as-is and refuses MKV.
+directory). Without `ffprobe` the add-on still casts MP4-family (MP4/M4V/MOV), WebM and MP2T files
+as-is and refuses MKV.
 
 ### From the Kodi repository (users, the default)
 

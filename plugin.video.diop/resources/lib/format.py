@@ -71,6 +71,9 @@ def _silent(message, level="info"):
 
 def codec_label(codec_name):
     """Return the user-readable name of an ffprobe codec_name."""
+    if not codec_name:
+        # ffprobe omits codec_name for a stream whose codec it cannot identify.
+        return "unknown"
     return CODEC_LABELS.get(codec_name, codec_name)
 
 
@@ -283,14 +286,21 @@ def remux(plan, destination, ffmpeg=const.DEFAULT_FFMPEG, log=None, should_abort
     except OSError:
         raise FormatError("ffmpeg could not be run at %s; install ffmpeg or set its path in Diop "
                           "settings" % ffmpeg)
-    while True:
-        try:
-            _, stderr = process.communicate(timeout=poll_interval)
-            break
-        except subprocess.TimeoutExpired:
-            if should_abort is not None and should_abort():
-                _stop_process(process)
-                raise FormatError("cast aborted while remuxing")
+    try:
+        while True:
+            try:
+                _, stderr = process.communicate(timeout=poll_interval)
+                break
+            except subprocess.TimeoutExpired:
+                if should_abort is not None and should_abort():
+                    raise FormatError("cast aborted while remuxing")
+    except FormatError:
+        _stop_process(process)
+        raise
+    except Exception as error:
+        # Never leave ffmpeg running while prepare removes the directory it is writing into.
+        _stop_process(process)
+        raise FormatError("ffmpeg failed while remuxing: %s" % error)
     if process.returncode != 0:
         detail = _last_stderr_line(stderr) or "ffmpeg exited with status %s" % process.returncode
         raise FormatError(detail)
