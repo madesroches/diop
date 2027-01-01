@@ -34,10 +34,9 @@ the full README install section stay in #12, which reuses the same build script.
 
 Run in this order, before the branch is merged:
 
-1. Re-run the history audit (commands in Phase 1 step 2 below) and record the result.
-2. `gh repo edit madesroches/diop --visibility public --accept-visibility-change-consequences`
+1. `gh repo edit madesroches/diop --visibility public --accept-visibility-change-consequences`
    — the license is already Apache-2.0 and the docs ship as they are.
-3. Enable Pages with Actions as the source:
+2. Enable Pages with Actions as the source:
    `gh api -X POST repos/madesroches/diop/pages -f build_type=workflow` (a project site, no custom
    domain; base URL `https://madesroches.github.io/diop/`).
 
@@ -73,17 +72,24 @@ add-on has none either; Kodi falls back to its default).
 
 Stdlib only (`argparse`, `hashlib`, `pathlib`, `shutil`, `xml.etree.ElementTree`, `zipfile`).
 CLI: `python3 tools/build_repo.py [--out DIR]`, default `--out dist`, repo root derived from
-`__file__`. Functions kept small and pure for the unit tests: `find_addons(root)`,
-`read_addon(addon_dir)`, `build_zip(addon_dir, addon_id, version, out_dir)`,
-`render_addons_xml(addon_dirs)`, `build(root, out)`.
+`__file__`, and a relative `--out` resolves against that repo root. Functions kept small and pure
+for the unit tests: `find_addons(root)`, `read_addon(addon_dir)`,
+`build_zip(addon_dir, addon_id, version, out_dir)`, `render_addons_xml(addon_dirs)`,
+`build(root, out)`.
 
 - **Discover** add-ons as immediate subdirectories of the repo root containing `addon.xml`,
   sorted by name (today `plugin.video.diop`, `repository.diop`).
 - **Read** each `addon.xml` with ElementTree; get `id` and `version` from the root attributes.
   Raise `BuildError` when `addon.xml` is missing or malformed, or when `id` differs from the
   directory name (Kodi expects the zip's top-level folder to be the add-on id).
-- **Reset** the output directory (`rmtree` if present, then recreate) so no stale zip survives a
-  rebuild.
+- **Reset** the output directory so no stale zip survives a rebuild. Guard it: if `out` does not
+  exist, create it; if it exists and is empty, use it; if it is non-empty, only clear it when it
+  contains the `.diop-build` marker this build writes as its very first file after creating or
+  accepting `out` — otherwise raise `BuildError` (non-zero exit) and delete nothing. So the repo
+  root, an ancestor of it, and any add-on source directory are rejected, while `dist/`, a
+  pre-existing empty directory, an absolute temp directory and a previous build's output all work.
+  The marker is a dotfile, so it is not zipped and `actions/upload-pages-artifact` excludes it
+  from publication.
 - **Zip** each add-on to `<out>/<id>/<id>-<version>.zip`, entries rooted at `<id>/`, sorted by
   relative posix path, `ZIP_DEFLATED`, fixed entry timestamp `(1980, 1, 1, 0, 0, 0)` so a rebuild
   is byte-identical. Skip `__pycache__/`, `*.pyc`, and dotfiles (`.*`) at any depth.
@@ -195,7 +201,9 @@ which puts `<repo>/tools` at the front of `sys.path` before importing `build_rep
   element, and the declaration appears once; an empty distributed list raises `BuildError`.
 - `build`: fixture repo → `addons.xml`, `addons.xml.md5` equal to the hex MD5 of the exact
   `addons.xml` bytes, `<id>/<id>-<version>.zip` for both add-ons, and a stale file left in the
-  output directory from a prior run is gone.
+  output directory from a prior run is gone (rebuilding over a previous build's output succeeds).
+  A non-empty pre-existing output directory without the `.diop-build` marker — a fixture add-on
+  directory or the repo root — raises `BuildError` and its contents survive.
 - One test against the real repo: `build(repo_root, tmp)` produces
   `plugin.video.diop/plugin.video.diop-<version>.zip` and `repository.diop/repository.diop-<version>.zip`
   matching the versions in the real `addon.xml` files, and `addons.xml` lists `plugin.video.diop`
@@ -208,21 +216,14 @@ which puts `<repo>/tools` at the front of `sys.path` before importing `build_rep
    `GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/madesroches/diop.git
    /tmp/diop-clone-check` succeeds (then remove the clone). Not automated: repo visibility and the
    unauthenticated clone path are GitHub-side state.
-2. **Pages settings.** `gh api repos/madesroches/diop/pages --jq '{build_type,html_url}'` →
-   `{"build_type":"workflow","html_url":"https://madesroches.github.io/diop/"}`. Not automated:
-   GitHub repository configuration.
-3. **Served files after the PR merges.** `curl -fsS https://madesroches.github.io/diop/addons.xml
+2. **Served files after the PR merges.** `curl -fsS https://madesroches.github.io/diop/addons.xml
    -o /tmp/addons.xml`, `curl -fsS https://madesroches.github.io/diop/addons.xml.md5`, then
    `md5sum /tmp/addons.xml` matches that checksum (digest of the exact bytes), and
    `curl -fsS -o /dev/null -w '%{http_code}\n'
    https://madesroches.github.io/diop/plugin.video.diop/plugin.video.diop-0.1.0.zip` and the same
    for `repository.diop/repository.diop-0.1.0.zip` → `200`. Not automated: the deploy only runs
    from `main`, after merge, and the check spans GitHub Pages hosting.
-4. **Local preview before merge.** `python3 tools/build_repo.py --out /tmp/diop-dist && python3 -m
-   http.server -d /tmp/diop-dist 8080` and `curl` `addons.xml` and both zips from it. Not
-   automated: exercises the HTTP serving path a test does not stand up, though the files
-   themselves are unit-tested.
-5. **Fresh Kodi install from the Pages URL** (the issue's third done-when, shared with #12): on a
+3. **Fresh Kodi install from the Pages URL** (the issue's third done-when, shared with #12): on a
    Kodi 21 box with a default profile, download `repository.diop-0.1.0.zip`, Settings → Add-ons →
    Install from zip file, then Install from repository → Diop repository → Video add-ons → Diop →
    Install, enable, set `library_dir`, restart Kodi, cast a file. Not automated: needs a Kodi box
