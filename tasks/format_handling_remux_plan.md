@@ -61,7 +61,7 @@ MP3/Opus/FLAC (Vorbis cannot go into MP4). Supported subtitles: SRT (`subrip`) a
 
 | Container (extension) | Video | Audio | Subtitles | Action |
 |---|---|---|---|---|
-| MP4, M4V, MOV, WebM, MP2T (`.mp4 .m4v .mov .webm .ts`) | supported | none, or ≥1 supported | – (not checked) | cast as-is, `content_type_for(name)` |
+| MP4, M4V, WebM, MP2T (`.mp4 .m4v .webm .ts`) — plus MOV, unchanged from today: diop's existing MP4-family guess advertised as `video/quicktime`, not a receiver-documented container | supported | none, or ≥1 supported | – (not checked) | cast as-is, `content_type_for(name)` |
 | MKV (`.mkv`) | in the MP4-copyable set | none, or ≥1 in the MP4-copyable set | none, or ≥1 supported | remux to MP4 (`video/mp4`), first audio stream in the MP4-copyable set |
 | any | outside the supported set (MPEG-2, VC-1, WMV3…) | – | – | refuse: video codec |
 | any | supported | streams present, none supported (DTS, TrueHD…) | – | refuse: audio codec |
@@ -210,8 +210,9 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
 - `_close_resources` (`:250`) also swaps out `self._temp_dir` and, after stopping the server,
   `shutil.rmtree(temp_dir)` inside a `try`/`except Exception` that logs at `debug`. It is the single
   cleanup site: `_do_teardown` calls it on every path (stop, idle, failure, disconnect) and
-  `_handle_start_failure` calls it again after teardown, so the remuxed file is deleted once the
-  media server that served it is closed.
+  `_handle_start_failure` calls it again after teardown, so the remuxed file is deleted, best
+  effort, once the media server that served it is closed (see Decisions: a request still
+  streaming can keep the file open on Windows).
 
 ### Settings, timeout, listing
 
@@ -289,6 +290,28 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
 - ffmpeg and ffprobe are required on the library machine and never vendored; without ffprobe an
   extension-only fallback casts supported extensions as-is and refuses MKV.
 - Subtitle sidecars (SRT→WebVTT) and transcoding for DTS/PGS-only files are deferred.
+- AFK: Remux progress and cancel — accepted: no progress dialog and no asynchronous `/cast`; a
+  feature-length remux blocks `default.py:_play` inside `control.cast_file` for up to
+  `const.CAST_REQUEST_TIMEOUT` (600 s) with no feedback, and the only stops that reach the remux
+  are `service.py`'s `/stop` on Kodi shutdown and the client-side timeout (`_play` blocks before
+  `setResolvedUrl`, a second `/cast` waits behind `SessionManager._cast_lock`). Issue #3 asks for
+  neither progress nor cancellation, so no new UI or asynchronous casting machinery is added.
+- AFK: Remux temp-dir cleanup is best-effort — `MediaServer` keeps `daemon_threads = True` and
+  `stop()` joins only the serve_forever thread, so an in-flight `MediaHandler._stream` can still
+  hold the remuxed file open when `_close_resources` runs `shutil.rmtree(temp_dir)`; on Windows
+  that `PermissionError` is swallowed at `debug` and a `diop-remux-*` directory can be left
+  behind. Joining handler threads and `media_server.py` changes stay out of scope; the Manual
+  Verification expectation is softened to "gone once no request is still streaming" and a
+  leftover is the documented best-effort case, not a failure.
+- AFK: MOV is unchanged — `.mov` stays in the cast-as-is row of the classification table,
+  annotated there as diop's existing MP4-family guess advertised as `video/quicktime`, not a
+  receiver-documented container (MP4, WebM and MP2T are the documented ones); no behaviour change
+  and no new container claim in `docs/design.md`.
+- AFK: Subtitles — an MKV whose subtitle streams are all unsupported (e.g. PGS-only) is refused
+  with a readable message, as issue #3 requires; a file cast as-is is never refused for its
+  subtitles (an `.mp4` with `mov_text`, a `.ts` with DVB/teletext), and this change carries no
+  subtitle track at all (`-sn` drops them in the remux); subtitle sidecars (SRT→WebVTT) and
+  transcoding stay deferred.
 
 ## Documentation
 
@@ -422,12 +445,14 @@ does not need one.
    mkv-h264-ac3.mkv (video=h264, audio=ac3) to ...`, `diop: remux finished in ...s`, `state
    connecting -> launching -> loading -> buffering -> playing`, a `MEDIA_STATUS` with
    `media.duration` ≈ 20 and
-   `GET /<token>/mkv-h264-ac3.mp4 ... 206` from `192.168.2.157`, the picture on the TV, and no
-   `diop-remux-*` directory left after `stop()`. The two `diop: remux*` lines and the no
-   `diop-remux-*` directory check apply only to the primary path; in the fallback the session
-   takes the extension-only `PLAY` path (no remux line, no temp dir). If no Windows ffmpeg can be
-   obtained: run `format.remux_command` from WSL ffmpeg to produce the MP4 in
-   `/mnt/c/Users/mades/diop-fixtures` and live-cast that MP4 from Windows Python with
+   `GET /<token>/mkv-h264-ac3.mp4 ... 206` from `192.168.2.157`, the picture on the TV, and the
+   `diop-remux-*` directory gone after `stop()` once no request is still streaming (a leftover on
+   Windows while the TV is still fetching is the documented best-effort case, not a failure). The
+   two `diop: remux*` lines and the `diop-remux-*` directory check apply only to the primary
+   path; in the fallback the session takes the extension-only `PLAY` path (no remux line, no temp
+   dir). If no Windows ffmpeg can be obtained: run `format.remux_command` from WSL ffmpeg to
+   produce the MP4 in `/mnt/c/Users/mades/diop-fixtures` and live-cast that MP4 from Windows
+   Python with
    `library_dir=r"C:\Users\mades\diop-fixtures"` and no `ffmpeg=` — that still proves the receiver
    decodes AC-3 in the remuxed MP4 and reports the right duration. Record the observed
    `MEDIA_STATUS` payload in `docs/cast-notes.md`.
@@ -435,11 +460,4 @@ does not need one.
 
 ## Open Questions
 
-- **Remuxing blocks Kodi with no progress and no cancel** — whether to add a
-  user-cancellable, progress-reporting path (e.g. `/cast` returning before the remux, or a Kodi
-  progress dialog with a cancel button that posts `/stop`), or to accept that a feature-length
-  remux blocks `default.py:_play` in `control.cast_file` for up to `const.CAST_REQUEST_TIMEOUT`
-  with no feedback. The code cannot settle it: `_play` blocks before `setResolvedUrl` and the only
-  `/stop` callers are `_stop` (a listing item, unreachable while `_play` is blocked) and
-  `service.py` on Kodi shutdown, and a second `/cast` waits behind `SessionManager._cast_lock`, so
-  the abort path the plan relies on has no reachable caller during the remux.
+- None.
