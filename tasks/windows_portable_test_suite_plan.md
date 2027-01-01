@@ -214,3 +214,7 @@ Windows 11 box that reported the issue:
   job in this change — issue #28 only asks for a green suite on the non-elevated Windows dev box,
   and adding a second required platform per PR (with the `AGENTS.md` Commands update that follows)
   changes CI shape and cost beyond that ask, so it stays a separate maintainer decision.
+- Implementation: `tests/test_portability.py`'s `assertRaises(unittest.SkipTest)` case accepts the
+  failed link either as written or with its backslashes doubled, because Windows' `OSError`
+  renders the path repr-escaped (`[WinError 3] ...: 'C:\\...\\video.mp4' -> 'C:\\...\\link.mp4'`) and
+  the plain `assertIn(link, ...)` the Testing Strategy describes cannot match there.

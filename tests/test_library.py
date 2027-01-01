@@ -6,8 +6,10 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 "plugin.video.diop", "resources", "lib"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import library
+import portability
 
 
 class LibraryTest(unittest.TestCase):
@@ -64,20 +66,25 @@ class LibraryTest(unittest.TestCase):
             self.touch(name)
         self.assertEqual(library.list_videos(self.tmpdir), sorted(names))
 
-    def test_missing_empty_and_unreadable_dir(self):
+    def test_missing_and_empty_directories_list_nothing(self):
         self.assertEqual(library.list_videos(""), [])
         self.assertEqual(library.list_videos(os.path.join(self.tmpdir, "absent")), [])
         self.assertEqual(library.list_videos(None), [])
         self.assertFalse(library.usable_dir(""))
         self.assertFalse(library.usable_dir(os.path.join(self.tmpdir, "absent")))
         self.assertTrue(library.usable_dir(self.tmpdir))
-        if os.geteuid() != 0:
-            locked = os.path.join(self.tmpdir, "locked")
-            os.mkdir(locked)
-            self.touch(os.path.join("locked", "video.mp4"))
-            os.chmod(locked, 0o000)
-            self.assertEqual(library.list_videos(locked), [])
-            self.assertFalse(library.usable_dir(locked))
+
+    def test_an_unreadable_directory_lists_nothing_and_is_not_usable(self):
+        if not hasattr(os, "geteuid"):
+            self.skipTest("chmod cannot make a directory unreadable on this platform")
+        if os.geteuid() == 0:
+            self.skipTest("running as root: chmod 000 stays readable")
+        locked = os.path.join(self.tmpdir, "locked")
+        os.mkdir(locked)
+        self.touch(os.path.join("locked", "video.mp4"))
+        os.chmod(locked, 0o000)
+        self.assertEqual(library.list_videos(locked), [])
+        self.assertFalse(library.usable_dir(locked))
 
     def test_resolve_file_accepts_a_plain_name(self):
         path = self.touch("first video.mp4")
@@ -98,7 +105,7 @@ class LibraryTest(unittest.TestCase):
         target = os.path.join(outside, "video.mp4")
         with open(target, "wb") as handle:
             handle.write(b"0123")
-        os.symlink(target, os.path.join(self.tmpdir, "link.mp4"))
+        portability.symlink_or_skip(target, os.path.join(self.tmpdir, "link.mp4"))
         with self.assertRaises(ValueError):
             library.resolve_file(self.tmpdir, "link.mp4")
 
@@ -140,7 +147,7 @@ class LibraryTest(unittest.TestCase):
         with open(target, "wb") as handle:
             handle.write(b"0123")
         link = os.path.join(self.tmpdir, "link.mp4")
-        os.symlink(target, link)
+        portability.symlink_or_skip(target, link)
         self.assertEqual(library.resolve_path([self.tmpdir, outside], link), os.path.realpath(target))
         with self.assertRaises(ValueError):
             library.resolve_path([self.tmpdir], link)

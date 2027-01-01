@@ -33,7 +33,7 @@ REPOSITORY_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def make_addon(root, addon_id, version="0.1.0"):

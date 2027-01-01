@@ -12,6 +12,7 @@ sys.path.insert(0, ADDON_DIR)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fake_xbmc  # noqa: E402
+import portability  # noqa: E402
 
 fake_xbmc.install()
 
@@ -119,7 +120,7 @@ class DefaultTest(unittest.TestCase):
         target = os.path.join(outside, "escape.mp4")
         with open(target, "wb") as handle:
             handle.write(b"0")
-        os.symlink(target, os.path.join(self.tmpdir, "escape.mp4"))
+        portability.symlink_or_skip(target, os.path.join(self.tmpdir, "escape.mp4"))
         self.run_plugin("", handle=-1)
         labels = [label for _, _, label, _ in self.xbmcplugin.directory_items]
         self.assertEqual(labels, ["Stop casting", "first video.mp4", "second.mp4"])

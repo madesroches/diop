@@ -1,3 +1,5 @@
+v0.3.3
+- Version bump only: no user-visible change.
 v0.3.2
 - Kodi keeps a silent stub player while a cast runs: the service serves a synthetic silent WAV
   from `127.0.0.1` whose duration is the item's (ffprobe's duration first, the listitem's
