@@ -97,8 +97,6 @@ which is what `docs/cast-notes.md`'s measurement sections are waiting for.
    tests listed in Testing Strategy.
 6. `docs/cast-notes.md`: record the measured `LOAD` reply quirk and where diop resolves it.
 7. Run `python3 -m unittest discover -s tests -v` from the repo root.
-8. Cast a real video to the Streamer with the fixed code (Manual Verification) before calling the
-   fix working.
 
 ## Files to Modify
 
@@ -133,9 +131,10 @@ which is what `docs/cast-notes.md`'s measurement sections are waiting for.
 Automated, run from the repo root with `python3 -m unittest discover -s tests -v`:
 
 - `tests/test_session.py`, `FakeCastClient` scripting the `(NS_MEDIA, LOAD)` reply:
-  - **Regression test pinning issue #19**: the `LOAD` reply is the issue's payload verbatim
-    (`mediaSessionId 1`, `playerState "IDLE"`, `currentTime 0`, `media` with the LAN URL, no
-    `idleReason`, `extendedStatus {"playerState": "LOADING", "mediaSessionId": 1}`). Assert the
+  - **Regression test pinning issue #19**: the `LOAD` reply is the issue's payload
+    (`mediaSessionId 1`, `playerState "IDLE"`, `currentTime 0`, `media` carrying a placeholder
+    LAN URL or omitted since the session never reads it, no `idleReason`,
+    `extendedStatus {"playerState": "LOADING", "mediaSessionId": 1}`). Assert the
     session stays `loading` (`state_log == [connecting, launching, loading]`), no media `STOP` and
     no receiver `STOP` are sent, the client stays open, the media server port still accepts
     connections, no timing line is logged, and the ignored-`IDLE` line is logged at `info`. Then a
@@ -164,7 +163,8 @@ The user requires an actual cast to the Streamer before this is called working; 
 is run from WSL on the Windows box, where `192.168.2.157` is reachable and the library is at
 `/mnt/g/Films`.
 
-1. **Live cast through the fixed session** — a throwaway script in the scratch root that builds
+1. **Live cast through the fixed session** — a throwaway script in the scratch root that adds
+   `plugin.video.diop/resources/lib` to `sys.path` before importing `session`, builds
    `CastSession("/mnt/g/Films", "192.168.2.157", log=print)`, calls `start("Big.Eyes.2014.mp4")`,
    logs `session.status()` for ~30 s, then `stop()`. Expected: `connecting -> launching -> loading
    -> buffering -> playing`, the `ignoring media IDLE: extendedStatus playerState=LOADING` line,
