@@ -80,29 +80,41 @@ sample rate and `block_align` is 1, so the whole file is:
 exists on disk, and a `Range` request at any offset is either a slice of the header or
 `b"\x80" * n`. Duration is the `data` chunk size (no per-frame timing to get wrong), seeking is a
 byte offset, and nothing decodes or encodes anything: no ffmpeg, no temp file. The uint32 chunk
-sizes cap a stub at ~149 hours (`(2**32 - 1 - 36) / 8000` s); a longer duration is clamped with a
-`warning` log line (no film is that long).
+sizes cap a stub at ~149 hours: the clamp is `MAX_DATA_SIZE = 4294967258`, the largest **even**
+data size whose `36 + data_size` still fits a uint32, and the even round-up is applied *before*
+the clamp, so a clamped value is always one `wav_header` accepts. A duration over the cap is
+clamped through `data_size_for`'s `log` callable at `warning` (no film is that long).
 
-`resources/lib/stub.py` (new; imports `const` only):
+`resources/lib/stub.py` (new; imports `const` only), with the `log(message, level="info")`
+callable and `_silent` default the other lib modules use:
 
 ```python
 HEADER_SIZE = 44
 CHUNK_SIZE = 64 * 1024
 SILENCE_BYTE = b"\x80"
+MAX_DATA_SIZE = 4294967258   # largest even data_size with 36 + data_size <= 0xFFFFFFFF
+
+def _silent(message, level="info"):
+    pass
 
 class StubError(Exception): ...
 
 def wav_header(data_size, sample_rate=const.STUB_SAMPLE_RATE): ...   # 44 bytes, raises StubError
                                                                     # when 36 + data_size > 0xFFFFFFFF
-def data_size_for(duration, sample_rate=const.STUB_SAMPLE_RATE): ... # even sample count, clamped
+def data_size_for(duration, sample_rate=const.STUB_SAMPLE_RATE, log=None): ...
+    # even sample count rounded up, then clamped to MAX_DATA_SIZE (warning when clamped)
 class SilenceStub:
     """A synthetic silent WAV of duration seconds: size, content_type, name, iter_range."""
     content_type = const.STUB_CONTENT_TYPE
     name = const.STUB_NAME
-    def __init__(self, duration, sample_rate=const.STUB_SAMPLE_RATE): ...  # StubError if not finite > 0
+    def __init__(self, duration, sample_rate=const.STUB_SAMPLE_RATE, log=None): ...
+        # StubError if not finite > 0; passes log to data_size_for
     self.size = HEADER_SIZE + data_size
     def iter_range(self, start, length): ...  # yields bytes, header slice then 0x80 fill, <= 64 KiB
 ```
+
+`log=None` defaults to `_silent` inside `data_size_for` (`log_fn = log or _silent`) and is threaded
+through `SilenceStub.__init__`, so a clamped duration warns only when a caller passes a logger.
 
 `const` gains `STUB_SAMPLE_RATE = 8000`, `STUB_CONTENT_TYPE = "audio/wav"`, `STUB_NAME = "stub.wav"`,
 `MEDIA_COMMAND_TIMEOUT = 5.0`.
@@ -147,8 +159,9 @@ machine fetches the stub, so it is never exposed on the LAN). Both close on tear
 Cast reader thread on a request:
 
 - **Start.** `_run_start` starts the media server, then (when a duration is known) builds
-  `media_server.MediaServer(stub.SilenceStub(duration), "127.0.0.1", log=…)`, starts it, and
-  computes `stub_url = "http://127.0.0.1:%d%s" % (stub.port, stub.url_path)`; it logs
+  `media_server.MediaServer(stub.SilenceStub(duration, log=self._log_fn), "127.0.0.1",
+  log=self._log_fn)`, starts it, and computes
+  `stub_url = "http://127.0.0.1:%d%s" % (stub.port, stub.url_path)`; it logs
   `diop: serving the stub for <name> at <stub_url> (%.1fs)` at `info`. After `LOAD` is accepted
   `start()` returns `{"stub_url": stub_url_or_None, "duration": duration_or_None}`, and
   `SessionManager.cast` returns `{"ok": True, "stub_url": …, "duration": …}` — `/cast` already
@@ -205,9 +218,12 @@ Cast reader thread on a request:
 ### Plugin: resolve (or play) the stub listitem
 
 - `default.py` imports `const`; `_cast` returns the `/cast` reply dict (or `None` after notifying a
-  `ControlError` and calling `_finish(handle)`), and a new `_start_stub(handle, reply, title,
+  `ControlError` and calling `_finish(handle)`), and a new `_start_stub(handle, reply, path, title,
   duration, art)` does the player hand-off:
   - no `stub_url` in the reply → `_finish(handle)` (today's behaviour);
+  - the title is resolved once here, for both entry paths: the `title` argument, else
+    `kodi.listitem_target()`'s title, else `library.display_name(path)` — so a `cast-current` of a
+    titleless playing target still hands Kodi the file name rather than `None`;
   - otherwise build `xbmcgui.ListItem(title)`: `setPath(stub_url)`, `setMimeType("audio/wav")`,
     `getVideoInfoTag()` → `setTitle(title)` and `setDuration(int(round(duration)))` when a duration
     is known (the reply's duration wins over the caller's), `setArt(art)` when there is art; and
@@ -215,11 +231,13 @@ Cast reader thread on a request:
     `kodi.play_item(stub_url, item)` when `handle < 0`.
 - `main()`'s `mode=cast` branch parses `duration` (absent → `None`; not a finite number > 0 →
   notify `Invalid duration`, `_finish(handle)`, return — the `start_time` pattern) and the
-  `art.<key>` query params into an art dict; title falls back to `kodi.listitem_target()`'s title,
-  then the file name, so `RunPlugin` from the context menu keeps the library item's art even when
-  `sys.listitem` is not visible to the plugin process.
-- `_cast_current` passes the playing item's duration, stops the old player after the cast succeeds
-  and then starts the stub (`stop_player` before `play_item`, since Kodi has one player).
+  `art.<key>` query params into an art dict; it hands the URL's `title` (possibly `None`) and `path`
+  to `_start_stub`, which applies the title fallback — so `RunPlugin` from the context menu keeps
+  the library item's art even when `sys.listitem` is not visible to the plugin process.
+- `_cast_current` passes the playing item's `path`, its possibly-`None` title, duration and art to
+  `_start_stub` (the fallback there covers a titleless playing item), stops the old player after
+  the cast succeeds and then starts the stub (`stop_player` before `play_item`, since Kodi has one
+  player).
 - `context.py` passes `duration=target.get("duration")` and `art=target.get("art")` to
   `control.cast_url`, which gains `duration=None, art=None`: `duration` as `"%.3f"`, each art entry
   as its own `art.<key>=<url>` query parameter (`urlencode`-quoted, only non-empty string values,
@@ -233,23 +251,24 @@ Cast reader thread on a request:
 1. `plugin.video.diop/resources/lib/const.py`: `STUB_SAMPLE_RATE`, `STUB_CONTENT_TYPE`,
    `STUB_NAME`, `MEDIA_COMMAND_TIMEOUT`.
 2. `plugin.video.diop/resources/lib/stub.py` (new): `StubError`, `wav_header`, `data_size_for`,
-   `SilenceStub`.
+   `SilenceStub`, the `log=None` callable defaulting to `_silent`, and the clamp `warning` line.
 3. `plugin.video.diop/resources/lib/media_server.py`: `FileSource`, the `source` protocol on
    `MediaHandler`/`_handler_class`/`MediaServer` (string path still accepted).
 4. `plugin.video.diop/resources/lib/format.py`: `duration` on `Plan` and `Prepared`, `_duration`,
    `classify` and `prepare`.
 5. `plugin.video.diop/resources/lib/cast.py`: the two `EXPECTED_REPLIES` entries.
 6. `plugin.video.diop/resources/lib/session.py`: `kodi_player` seam, `duration` on `start`/
-   `_run_start`/`SessionManager.cast`, the stub server and `stub_url` in the start result, the
-   cast→Kodi and Kodi→Cast mirroring, `kodi_event`, teardown order, `_close_resources` closing the
-   stub server.
+   `_run_start`/`SessionManager.cast`, the stub server (constructed with `log=self._log_fn`) and
+   `stub_url` in the start result, the cast→Kodi and Kodi→Cast mirroring, `kodi_event`, teardown
+   order, `_close_resources` closing the stub server.
 7. `plugin.video.diop/resources/lib/kodi.py`: `listitem_target` art/duration, `playing_target`
    duration, `play_item`, `KodiPlayerBridge`.
 8. `plugin.video.diop/service.py`: build and wire the bridge.
 9. `plugin.video.diop/resources/lib/control.py`: `/cast` `duration` validation, `cast_path`
    `duration`, `cast_url` `duration` and `art.<key>`.
-10. `plugin.video.diop/default.py` and `plugin.video.diop/context.py`: the stub listitem hand-off,
-    `_parse_duration`, art params, `cast-current` ordering.
+10. `plugin.video.diop/default.py` and `plugin.video.diop/context.py`: the stub listitem hand-off
+    with the title fallback in `_start_stub`, `_parse_duration`, art params, `cast-current`
+    ordering.
 11. `plugin.video.diop/addon.xml`: bump `version` to `0.3.2`, update the `<description>`; add the
     `v0.3.2` entry to `plugin.video.diop/changelog.txt`.
 12. Tests (see Testing Strategy), including the `tests/fake_xbmc.py` additions.
@@ -318,7 +337,10 @@ Cast reader thread on a request:
   the live run (states, `GET`/`HEAD` lines, which Kodi player and type Kodi opened, `Player.GetItem`
   file, and what the library machine's screen shows during a cast); a "PLAY/PAUSE/STOP" note on the
   media-transport requests the add-on now sends and the `MEDIA_STATUS` they are answered with.
-- `docs/design.md`: Topology ("returns Kodi to the listing" → resolves the silent stub player);
+- `docs/design.md`: Playback — the sentence "The proof of concept sends only `LOAD` and `STOP`;
+  the transport commands come with the player-state work" no longer holds: the add-on now sends
+  media `PLAY`/`PAUSE` (mirrored from the stub) alongside `LOAD`/`STOP`; Topology ("returns Kodi
+  to the listing" → resolves the silent stub player);
   Control — the stub is now implemented (silent WAV, loopback, real duration from ffprobe), state
   what is mirrored (cast `PLAYING`/`PAUSED`/`IDLE` ↔ stub start/pause/resume/stop) and that seek
   mirroring and drift correction remain deferred; Open questions — replace the stub-player question
@@ -326,7 +348,10 @@ Cast reader thread on a request:
 - `README.md`: Status and Follow-up work — a silent stub player keeps Kodi's player active with the
   item's title, art and duration so Yatse sees it as now playing, pause/resume/stop mirror between
   Kodi and the cast, seeking is not mirrored yet; note that a cast without a known duration has no
-  Kodi player.
+  Kodi player; `## What it is` — the "casts and returns to the listing, with no Kodi player and
+  therefore no player state to mirror" sentence is replaced by the stub player (pause/resume/stop
+  mirrored, seek not); `## Triggers` — the cast URL's parameter list ("`path` … plus an optional
+  `title` and `start_time` in seconds") now also takes `duration` and `art.<key>`.
 - `AGENTS.md`: layout (`resources/lib/stub.py`; `kodi.py`'s `play_item`/`KodiPlayerBridge`;
   `session.py`'s `kodi_player` seam), the dependency lines, the media-server hard rule (a second
   loopback stub server per cast, same token/one-resource/GET-HEAD/Range/closed-on-teardown rules),
@@ -339,9 +364,12 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
 - `tests/test_stub.py` (new) — `wav_header`: every field of the 44-byte header for a known
   `data_size` (RIFF/`36 + data_size`/`WAVE`/`fmt `/16/PCM/mono/8000/8000/1/8/`data`/`data_size`),
   and `StubError` when `36 + data_size` exceeds a uint32; `data_size_for`: rounding, the even-sample
-  round-up, the uint32 clamp, zero/negative/non-finite durations via `subTest`; `SilenceStub`:
-  `size == 44 + data_size`, `content_type == "audio/wav"`, `name == "stub.wav"`, `StubError` on a
-  bad duration, `iter_range(0, 44)` is the header, `iter_range(44, 10)` is ten `0x80` bytes, a range
+  round-up applied before the clamp, the clamp to `MAX_DATA_SIZE` (4294967258) with
+  `wav_header(data_size_for(<huge>))` accepted, zero/negative/non-finite durations via `subTest`;
+  the clamp logs a `warning` through the given `log` callable and is silent with no logger;
+  `SilenceStub`: `size == 44 + data_size`, `content_type == "audio/wav"`, `name == "stub.wav"`,
+  `StubError` on a bad duration, `SilenceStub(<huge>, log=...)` logging the clamp warning at
+  `warning`, `iter_range(0, 44)` is the header, `iter_range(44, 10)` is ten `0x80` bytes, a range
   spanning the header boundary, a range past the end stops at `size`, chunks never exceed 64 KiB, and
   the concatenation of every chunk equals header + fill.
 - `tests/test_range_server.py` — a `MediaServer` over a synthetic source (a small in-test one, or
@@ -360,8 +388,11 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   sorted, quoted, empty art values dropped; `cast_path` sends `duration`; `/cast` answers 400
   `invalid duration` for `true`, `"10"`, `0`, `-1`, `1e400`, and accepts an absent field, `null`
   and `12.5` (recording `duration=None` and `12.5` on the fake manager).
-- `tests/test_session.py` — update the `manager.cast(...)` return-value assertions for the new
-  `stub_url`/`duration` keys, then add (with a `FakeKodiPlayer` recording `pause`/`resume`/`stop`
+- `tests/test_session.py` — update the existing surface the new fields touch: the `Prepared(...)`
+  constructions in the `play_prepare`/`remux_prepare` helpers and the one inline `prepare` fake, the
+  `manager.cast(...)` return-value assertions for the new `stub_url`/`duration` keys, and
+  `test_launch_status_reply_waits_for_the_receiver_status`'s `assertEqual(results, [None])`, which
+  now sees the start result dict; then add (with a `FakeKodiPlayer` recording `pause`/`resume`/`stop`
   arguments):
   - start returns a `stub_url` of the form `http://127.0.0.1:<port>/<32 hex>/stub.wav` and the
     duration; an HTTP `GET` on it returns `audio/wav`, the header and fill for the duration; a
@@ -392,16 +423,19 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   exception is logged at `warning`, and `stopped`/`ended` clear the recorded file.
 - `tests/test_default.py` — extend `fake_xbmc` first (record `ListItem.path`, `mime`, `art`, info
   tag title/duration and `getVideoInfoTag`; add an `xbmc.Player` fake recording `play(url,
-  listitem)`), then: a `/cast` reply with `stub_url` and `handle >= 0` calls `setResolvedUrl(handle,
-  True, item)` with the stub path, `audio/wav`, title and duration and never `_finish`'s
-  `(handle, False)`; `handle < 0` calls `xbmc.Player().play(stub_url, item)` and no
+  listitem)`), then: `fake_cast_path` accepts the new `duration=None` keyword and its recorded
+  `cast_calls` tuples gain the duration element; a `/cast` reply with `stub_url` and `handle >=
+  0` calls `setResolvedUrl(handle, True, item)` with the stub path, `audio/wav`, title and
+  duration and never `_finish`'s `(handle, False)`; `handle < 0` calls
+  `xbmc.Player().play(stub_url, item)` and no
   `setResolvedUrl`; art from `art.poster=` params and from `kodi.listitem_target()` reaches
   `setArt`; the reply's duration wins over the URL's; a reply without `stub_url` still resolves
   `False` and never plays; a `ControlError` notifies, resolves `False` and never plays; `mode=cast`
   with `duration=12.5` and `art.poster=http://x` passes both to `cast_path`; an unparsable, zero,
   negative or infinite `duration` notifies `Invalid duration`, never calls `cast_path` and resolves
   a real handle; `cast-current` passes the playing duration, stops the old player before starting
-  the stub, and leaves both alone when the cast fails.
+  the stub, and leaves both alone when the cast fails; `cast-current` with a `None`-title playing
+  target still starts the stub with the file name as its title.
 - `tests/test_context.py` — a listitem target with art and duration produces a URL carrying
   `duration` and `art.<key>` params; a target without them still produces the plain URL.
 
