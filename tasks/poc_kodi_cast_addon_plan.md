@@ -136,7 +136,10 @@ and returns that payload as a dict; it raises `CastError` on timeout, closed soc
 and `CastError` is also what `connect()` raises on a connection or TLS failure. The session's
 `RECEIVER_STATUS` wait after `LAUNCH` (that payload carries no `requestId`) is satisfied by the
 status callback; its `MEDIA_STATUS` wait after `LOAD` is the payload returned by `request()`. A
-reader thread reassembles frames, decodes, and routes each message:
+`request()` reply whose `type` is not the awaited success payload raises `CastError` carrying the
+receiver's `reason`, and a receiver-namespace payload matching no pending slot (such as
+`LAUNCH_ERROR`) is logged by the reader rather than dropped. A reader thread reassembles frames,
+decodes, and routes each message:
 `RECEIVER_STATUS`/`MEDIA_STATUS` payloads always go to the registered status callback;
 payloads with a `requestId` also complete the matching pending request (dict `requestId -> slot`).
 A heartbeat thread pings and calls the disconnect callback on timeout. `close()` stops threads and
@@ -147,7 +150,11 @@ closes the socket.
 `CastSession` owns one cast from request to teardown; it takes `library_dir`, `device_host` and
 `bind_host` as plain arguments and does not import `kodi`. `SessionManager` holds a lock and the
 single active session; the lock is held only while reading or swapping the active-session
-reference, never across the network waits in `start()`/`stop()`. States:
+reference, never across the network waits in `start()`/`stop()`. `SessionManager` publishes a new
+session as the active one before `start()` begins its network waits, so a concurrent `stop()`
+reaches it; `stop()` on a session still in `start()` aborts it — the in-flight `start()` stops
+waiting and raises `CastError`, and `stop()` performs the same teardown (close server, close
+socket). States:
 `idle → connecting → launching → loading → playing/buffering/paused → stopping → idle`, plus
 `failed`.
 
@@ -204,12 +211,12 @@ with `urllib.request` (timeouts: 60 s for `/cast`, 10 s for `/stop`, 5 s for `/s
 - `device_name` — text, default `Salle de séjour`.
 - `bind_host` — text, default `""` (auto-detect the LAN address toward the device).
 
-The service re-reads settings on each `/cast`, so setting changes need no Kodi restart.
+`service.py` reads the settings once at startup, so a settings change needs a Kodi restart.
 
 ### Kodi helpers (`lib/kodi.py`)
 
-The only `lib` module importing `xbmc*` (settings, log, notification, addon-data path,
-`xbmc.sleep`), so every other `lib` module imports with plain Python 3 and the tests run outside
+The only `lib` module importing `xbmc*` (settings, log, notification, addon-data path), so every
+other `lib` module imports with plain Python 3 and the tests run outside
 Kodi with fakes injected. Only `default.py` and `service.py` call it: they read the settings and
 the add-on-data path and pass the settings values (`library_dir`, `device_host`, `bind_host`) and
 the `control.json` path into `SessionManager`, `CastSession` and the control helpers as plain
@@ -235,7 +242,6 @@ plugin.video.diop/
   service.py
   resources/
     settings.xml
-    language/resource.language.en_gb/strings.po
     lib/
       const.py              # namespaces, app id, extension->mime, defaults
       kodi.py               # xbmc wrapper (only lib module importing xbmc)
@@ -264,9 +270,7 @@ docs/cast-notes.md
    `xbmc.python` 3.0.0, `xbmc.python.pluginsource` (`library="default.py"`, `<provides>video</provides>`),
    `xbmc.service` (`library="service.py"`, `start="startup"`), and `xbmc.addon.metadata`
    (summary/description, `platform all`, license `Apache-2.0`).
-2. Create `resources/settings.xml` with the four settings above and
-   `resources/language/resource.language.en_gb/strings.po` with the add-on and setting labels and
-   the user-facing messages.
+2. Create `resources/settings.xml` with the four settings above (literal English labels).
 3. Create `resources/lib/const.py` and `resources/lib/kodi.py`.
 4. Add `__pycache__/` and `*.pyc` to `.gitignore` (running the tests creates them).
 
@@ -305,8 +309,7 @@ docs/cast-notes.md
 ## Files to Modify
 
 - `plugin.video.diop/addon.xml`, `default.py`, `service.py` (new)
-- `plugin.video.diop/resources/settings.xml`,
-  `plugin.video.diop/resources/language/resource.language.en_gb/strings.po` (new)
+- `plugin.video.diop/resources/settings.xml` (new)
 - `plugin.video.diop/resources/lib/{const,kodi,library,proto,cast,media_server,session,control}.py` (new)
 - `tests/test_{proto,cast,range_server,library,session,control}.py` (new)
 - `tools/cast_probe.py` (new)
