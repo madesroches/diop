@@ -102,13 +102,14 @@ class StubError(Exception): ...
 def wav_header(data_size, sample_rate=const.STUB_SAMPLE_RATE): ...   # 44 bytes, raises StubError
                                                                     # when 36 + data_size > 0xFFFFFFFF
 def data_size_for(duration, sample_rate=const.STUB_SAMPLE_RATE, log=None): ...
+    # StubError if duration is not finite > 0 (this is the only place the check lives);
     # even sample count rounded up, then clamped to MAX_DATA_SIZE (warning when clamped)
 class SilenceStub:
     """A synthetic silent WAV of duration seconds: size, content_type, name, iter_range."""
     content_type = const.STUB_CONTENT_TYPE
     name = const.STUB_NAME
     def __init__(self, duration, sample_rate=const.STUB_SAMPLE_RATE, log=None): ...
-        # StubError if not finite > 0; passes log to data_size_for
+        # data_size = data_size_for(duration, sample_rate, log); StubError comes from there
     self.size = HEADER_SIZE + data_size
     def iter_range(self, start, length): ...  # yields bytes, header slice then 0x80 fill, <= 64 KiB
 ```
@@ -194,14 +195,19 @@ Cast reader thread on a request:
 
 ### kodi.py: listitem metadata, playing the stub, and the player bridge
 
-- `listitem_target()` gains `"art"` (`item.getArt()` in `try/except`, a dict of non-empty strings or
-  `None`) and `"duration"` (`info_tag.getDuration()` when positive, else `None`).
+- `listitem_target()` gains `"art"` — built by asking Kodi for each art key the `art.<key>` params
+  use (`ART_KEYS = ("thumb", "poster", "fanart", "banner", "clearlogo")`, the Kodi art types),
+  calling `item.getArt(key)` once per key in `try/except` (Kodi's `getArt` takes a key and returns
+  one string), keeping only non-empty string values, `None` when none — and `"duration"`
+  (`info_tag.getDuration()` when positive, else `None`).
 - `playing_target()` gains `"duration"` from `Player.GetProperties` `totaltime` via `_time_seconds`
-  (`None` when 0).
+  (`None` when 0); its `Player.GetProperties` request lists `["time", "totaltime"]`.
 - `play_item(url, listitem)` → `xbmc.Player().play(url, listitem)` for the no-handle paths
   (`RunPlugin`, `Player.Open`).
 - `KodiPlayerBridge(xbmc.Player)` — one instance created in `service.py` for the service's
-  lifetime, `set_handler(callback)` with the manager's `kodi_event`:
+  lifetime, `set_handler(callback)` with the manager's `kodi_event`. `__init__` calls
+  `xbmc.Player.__init__(self)` first, before storing its own state or `set_handler`: Kodi only
+  delivers the player callbacks to an instance whose base initializer ran:
   - `pause(url)` / `resume(url)` / `stop(url)`: resolve the active player
     (`Player.GetActivePlayers` → first `playerid`), read `Player.GetItem`'s `file`, and act only
     when it equals `url` (`Player.PlayPause {"playerid": id, "play": False|True}` or
@@ -263,7 +269,8 @@ Cast reader thread on a request:
    order, `_close_resources` closing the stub server.
 7. `plugin.video.diop/resources/lib/kodi.py`: `listitem_target` art/duration, `playing_target`
    duration, `play_item`, `KodiPlayerBridge`.
-8. `plugin.video.diop/service.py`: build and wire the bridge.
+8. `plugin.video.diop/service.py`: build and wire the bridge (`KodiPlayerBridge.__init__` calls
+   `xbmc.Player.__init__(self)` first).
 9. `plugin.video.diop/resources/lib/control.py`: `/cast` `duration` validation, `cast_path`
    `duration`, `cast_url` `duration` and `art.<key>`.
 10. `plugin.video.diop/default.py` and `plugin.video.diop/context.py`: the stub listitem hand-off
@@ -336,14 +343,19 @@ Cast reader thread on a request:
   the header table, the 8000 B/s size formula, the loopback token URL, and the measured result of
   the live run (states, `GET`/`HEAD` lines, which Kodi player and type Kodi opened, `Player.GetItem`
   file, and what the library machine's screen shows during a cast); a "PLAY/PAUSE/STOP" note on the
-  media-transport requests the add-on now sends and the `MEDIA_STATUS` they are answered with.
+  media-transport requests the add-on now sends and the `MEDIA_STATUS` they are answered with; and
+  the existing "One server, one token per cast" sentence under `## Media server` now reads as one
+  LAN media server (the real file) plus one loopback stub server (the silent WAV), each with its
+  own 32-hex token path.
 - `docs/design.md`: Playback — the sentence "The proof of concept sends only `LOAD` and `STOP`;
   the transport commands come with the player-state work" no longer holds: the add-on now sends
   media `PLAY`/`PAUSE` (mirrored from the stub) alongside `LOAD`/`STOP`; Topology ("returns Kodi
   to the listing" → resolves the silent stub player);
   Control — the stub is now implemented (silent WAV, loopback, real duration from ffprobe), state
   what is mirrored (cast `PLAYING`/`PAUSED`/`IDLE` ↔ stub start/pause/resume/stop) and that seek
-  mirroring and drift correction remain deferred; Open questions — replace the stub-player question
+  mirroring and drift correction remain deferred, and the existing "(served by the same add-on
+  HTTP server)" wording changes to the second loopback server; Open questions — replace the
+  stub-player question
   with what the live check leaves (Yatse's now-playing for a WAV stub, the library screen).
 - `README.md`: Status and Follow-up work — a silent stub player keeps Kodi's player active with the
   item's title, art and duration so Yatse sees it as now playing, pause/resume/stop mirror between
@@ -355,7 +367,7 @@ Cast reader thread on a request:
 - `AGENTS.md`: layout (`resources/lib/stub.py`; `kodi.py`'s `play_item`/`KodiPlayerBridge`;
   `session.py`'s `kodi_player` seam), the dependency lines, the media-server hard rule (a second
   loopback stub server per cast, same token/one-resource/GET-HEAD/Range/closed-on-teardown rules),
-  the log lines, `test_stub.py` in the test notes, and the version `0.3.2`.
+  the log lines, and `test_stub.py` in the test notes.
 
 ## Testing Strategy
 
@@ -365,10 +377,12 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   `data_size` (RIFF/`36 + data_size`/`WAVE`/`fmt `/16/PCM/mono/8000/8000/1/8/`data`/`data_size`),
   and `StubError` when `36 + data_size` exceeds a uint32; `data_size_for`: rounding, the even-sample
   round-up applied before the clamp, the clamp to `MAX_DATA_SIZE` (4294967258) with
-  `wav_header(data_size_for(<huge>))` accepted, zero/negative/non-finite durations via `subTest`;
+  `wav_header(data_size_for(<huge>))` accepted, `StubError` for a zero, negative, non-finite or
+  non-numeric duration via `subTest`;
   the clamp logs a `warning` through the given `log` callable and is silent with no logger;
   `SilenceStub`: `size == 44 + data_size`, `content_type == "audio/wav"`, `name == "stub.wav"`,
-  `StubError` on a bad duration, `SilenceStub(<huge>, log=...)` logging the clamp warning at
+  a bad duration raising `StubError` (delegated to `data_size_for`),
+  `SilenceStub(<huge>, log=...)` logging the clamp warning at
   `warning`, `iter_range(0, 44)` is the header, `iter_range(44, 10)` is ten `0x80` bytes, a range
   spanning the header boundary, a range past the end stops at `size`, chunks never exceed 64 KiB, and
   the concatenation of every chunk equals header + fill.
@@ -413,17 +427,21 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
     other than `stub_url`, an event before the stub exists and an event after teardown are ignored
     (no request, no state change); `FakeCastClient` answers `PLAY`/`PAUSE` with the matching
     `MEDIA_STATUS`, and the answering status does not loop the mirror (one `pause`/`resume` call).
-- `tests/test_kodi.py` — `listitem_target` returns art and duration (`getArt()`/`getDuration()`
-  present, raising, and absent via `subTest`); `playing_target` duration from `totaltime` and `None`
-  when the player has none; `play_item` calls the fake `xbmc.Player.play(url, listitem)`;
+- `tests/test_kodi.py` — `listitem_target` returns art and duration (per-key `getArt(key)` and
+  `getDuration()` present, raising, and absent via `subTest`, with a key-requiring fake so a no-arg
+  call fails); `playing_target` duration from `totaltime`, `None` when the player has none, and the
+  `Player.GetProperties` request asserts `properties == ["time", "totaltime"]`; `play_item` calls
+  the fake `xbmc.Player.play(url, listitem)`; `KodiPlayerBridge` construction asserts the fake
+  `xbmc.Player.__init__` ran, so a missing base call fails the test;
   `KodiPlayerBridge`: `pause`/`resume`/`stop` issue `Player.PlayPause` (`play` False/True) and
   `Player.Stop` for the active player when `Player.GetItem`'s `file` equals the URL, and issue
   nothing when it differs or no player is active; the callbacks record the file at
   `onPlayBackStarted` and deliver `started`/`paused`/`resumed`/`stopped`/`ended` with it, a handler
   exception is logged at `warning`, and `stopped`/`ended` clear the recorded file.
 - `tests/test_default.py` — extend `fake_xbmc` first (record `ListItem.path`, `mime`, `art`, info
-  tag title/duration and `getVideoInfoTag`; add an `xbmc.Player` fake recording `play(url,
-  listitem)`), then: `fake_cast_path` accepts the new `duration=None` keyword and its recorded
+  tag title/duration and `getVideoInfoTag`; `ListItem.getArt(key)` takes a key and returns a string,
+  so a no-arg call raises as it does on Kodi; add an `xbmc.Player` fake recording `play(url,
+  listitem)` and that its base `__init__` ran), then: `fake_cast_path` accepts the new `duration=None` keyword and its recorded
   `cast_calls` tuples gain the duration element; a `/cast` reply with `stub_url` and `handle >=
   0` calls `setResolvedUrl(handle, True, item)` with the stub path, `audio/wav`, title and
   duration and never `_finish`'s `(handle, False)`; `handle < 0` calls
