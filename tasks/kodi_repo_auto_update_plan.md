@@ -74,9 +74,8 @@ must serve a listing at the source URL. `tools/build_repo.py` gains `render_inde
 "Diop add-on repository", one `<a href="...">repository.diop-0.1.0.zip</a>` link per repository
 add-on, and a line with links to `addons.xml` and `addons.xml.md5`. `build()` writes it to
 `<out>/index.html` after the zips and the index, alongside `addons.xml` and `addons.xml.md5`.
-Only `repository.*` add-ons are linked (the plugin zip is not offered as a standalone install, so
-Kodi's `Install from zip file` browser shows only the repository zip to pick); `plugin.video.diop`
-is still installed through the repository, which is what gives updates. The file is deterministic
+Only `repository.*` add-ons are linked; `plugin.video.diop` is still installed through the
+repository, which is what gives updates. The file is deterministic
 like the rest of the output, so a rebuild stays byte-identical.
 
 Kodi lists the source via its HTTP directory parser (the anchors in that page), Pages serves
@@ -227,11 +226,11 @@ builds and deploys to Pages, and Kodi offers the update.
 4. `tests/test_check_release.py` (new; see Testing Strategy) and extend
    `RealRepoBuildTest` in `tests/test_repo_build.py` to assert the real plugin zip contains
    `plugin.video.diop/changelog.txt` and matches the `addon.xml` version.
-4. Add `.github/workflows/ci.yml` and `.github/workflows/release.yml`; delete
+5. Add `.github/workflows/ci.yml` and `.github/workflows/release.yml`; delete
    `.github/workflows/pages.yml`.
-5. Apply the `v*` tag deployment policy with the `gh api` command above and verify the policy list.
-6. Update `README.md` (install paths, symlink rule, releasing section).
-7. Run `python3 -m unittest discover -s tests -v`.
+6. Apply the `v*` tag deployment policy with the `gh api` command above and verify the policy list.
+7. Update `README.md` (install paths, symlink rule, releasing section).
+8. Run `python3 -m unittest discover -s tests -v`.
 
 ## Files to Modify
 
@@ -295,14 +294,13 @@ Automated, `python3 -m unittest discover -s tests -v` from the repo root:
   - `build`: `out/index.html` exists and links each `repository.*` zip, never the plugin zip;
     rebuilding yields identical bytes.
   - `RealRepoBuildTest`: `dist/index.html` links
-    `repository.diop/repository.diop-0.1.0.zip` (version from `addon.xml`), and the built plugin zip
-    contains `plugin.video.diop/changelog.txt` with the `addon.xml` version as its newest header.
+    `repository.diop/repository.diop-0.1.0.zip` (version from `addon.xml`).
   - The existing byte-identical rebuild test already covers deterministic zips, which is what
     makes a retagged rebuild's checksum stable.
 
 ## Manual Verification
 
-1. **Tag deployment policy applied.** After step 5, the policy listing command prints both
+1. **Tag deployment policy applied.** After step 6, the policy listing command prints both
    `branch:main` and `tag:v*`. Not automated: it is GitHub-side repository settings state.
 2. **A tag push publishes the release.** After the PR is merged to `main`, from a clean checkout of
    `main`: `git tag v0.1.0 && git push origin v0.1.0`, then
