@@ -30,7 +30,8 @@ def main():
     settings = kodi.settings()
     manager = SessionManager(settings["library_dir"], settings["device_host"],
                              bind_host=settings["bind_host"], log=kodi.log,
-                             ffmpeg=settings["ffmpeg_path"])
+                             ffmpeg=settings["ffmpeg_path"],
+                             roots=lambda: kodi.cast_roots(settings["library_dir"]))
     server = ControlServer(manager, log=kodi.log)
     control_json = kodi.control_json_path()
     server.start()

@@ -27,7 +27,8 @@ code generation.
   matches `plugin.video.diop/addon.xml`'s version *and* the first non-empty line of
   `plugin.video.diop/changelog.txt`.
 - Cast one file without Kodi (live debugging): `python3 tools/cast_probe.py <host> <file>`
-  (`--content-type`, `--connect-payload full|bare`, `--envelope full|minimal`).
+  (`--content-type`, `--connect-payload full|bare`, `--envelope full|minimal`,
+  `--start-time SECONDS`).
 - Lint/format: **none configured**. No linter, formatter or config file exists (`pyproject.toml`,
   `setup.cfg`, `tox.ini`, `requirements*.txt` absent) and CI has no lint step; the checks are
   `python3 -m unittest discover -s tests` and `python3 tools/build_repo.py --out dist` only.
@@ -35,9 +36,10 @@ code generation.
 ## Layout
 
 - `plugin.video.diop/` — the add-on Kodi installs: `addon.xml` (id, version), `changelog.txt`
-  (`vX.Y.Z` sections, newest first), `default.py` (plugin listing and play/stop actions),
-  `service.py` (startup service that owns the media server and the Cast session),
-  `resources/settings.xml`, `resources/lib/`.
+  (`vX.Y.Z` sections, newest first), `default.py` (plugin listing and the cast/stop actions),
+  `context.py` (the "Play on the living-room TV" context-menu script), `service.py` (startup
+  service that owns the media server and the Cast session), `resources/settings.xml`,
+  `resources/lib/`.
   - `resources/lib/const.py` — constants, Cast identifiers, timeouts, state names, plus shared
     payload helpers (`content_type_for`, `effective_player_state`).
   - `resources/lib/proto.py` — the `CastMessage` protobuf envelope, hand-rolled (stdlib only).
@@ -51,14 +53,18 @@ code generation.
     `ffmpeg` invocations (probe, remux to a `faststart` MP4, `FormatError`), and the supported
     container/codec sets behind `const.LIBRARY_EXTENSIONS` and `const.MIME_TYPES`.
   - `resources/lib/control.py` — the service's loopback control server (`/cast`, `/stop`,
-    `/status`) and the plugin's client helpers (`cast_file`, `stop_cast`).
-  - `resources/lib/library.py` — library listing, extension filter, file-name validation.
-  - `resources/lib/kodi.py` — the only module that imports `xbmc*`.
-  - Dependencies: `default.py` uses `kodi.py`, `control.py`, `library.py`; `service.py` uses
-    `kodi.py`, `control.py`, `session.py`; `session.py` uses `cast.py`, `media_server.py`,
-    `library.py`, `format.py`, `const.py`; `format.py` uses `const.py` only; `cast.py` uses
-    `proto.py`, `const.py`; `media_server.py`, `control.py` and `library.py` use `const.py` only.
-    Everything except `kodi.py` and the two entry points is `xbmc`-free.
+    `/status`) and the plugin's client helpers (`cast_url`, `cast_path`, `stop_cast`).
+  - `resources/lib/library.py` — library listing, extension filter, file-name validation
+    (`resolve_file`) and the cast-path gate (`resolve_path`).
+  - `resources/lib/kodi.py` — the only module that imports `xbmc*`; also the JSON-RPC helpers
+    behind the paths and the flip: `_jsonrpc`, `video_sources`, `cast_roots`, `listitem_target`,
+    `playing_target`, `stop_player`, `run_plugin`.
+  - Dependencies: `default.py` uses `kodi.py`, `control.py`, `library.py`; `context.py` uses
+    `kodi.py`, `control.py`; `service.py` uses `kodi.py`, `control.py`, `session.py`; `session.py`
+    uses `cast.py`, `media_server.py`, `library.py`, `format.py`, `const.py`; `format.py` uses
+    `const.py` only; `cast.py` uses `proto.py`, `const.py`; `media_server.py`, `control.py` and
+    `library.py` use `const.py` only. Everything except `kodi.py` and the three entry points is
+    `xbmc`-free.
 - `repository.diop/` — the Kodi repository add-on that points Kodi at the GitHub Pages site; built
   like any add-on, but kept out of `addons.xml` (its zip is linked from `index.html`).
 - `tools/` — standalone stdlib scripts, **not** shipped in the add-on zip: `build_repo.py`,
@@ -103,7 +109,8 @@ code generation.
   `diop-control`; `start()` is idempotent and `stop()` joins its thread.
 - **Tests:** `unittest` only — no pytest, no mocking library. Hand-written fakes stand in for the
   network and Kodi (`FakeCastClient` in `test_session.py`, `FakeSocket`/`FakeCastClient` in
-  `test_cast.py`). Each test module puts `plugin.video.diop/resources/lib` (and `tools/` for the
+  `test_cast.py`, the fake `xbmc*` modules installed in `sys.modules` by `test_default.py` and
+  `test_kodi.py`). Each test module puts `plugin.video.diop/resources/lib` (and `tools/` for the
   tools tests) on `sys.path` before importing. Threaded expectations poll with a
   `wait_for(predicate, timeout)` helper, not `sleep`; temp dirs come from `tempfile.mkdtemp` with
   `addCleanup`. Test names are full sentences describing behaviour
@@ -124,14 +131,16 @@ code generation.
 
 - **The LAN is the trust boundary.** Cast has no pairing or auth; anyone on the LAN can drive the
   receiver. Accepted for now — do not add auth short of a design change.
-- **`library.resolve_file()` is the only way to turn a file name into a path.** It rejects path
-  separators, dotfiles, non-files, and anything whose real path is outside `library_dir`
-  (symlinks included). Never assemble the media path by hand.
+- **`library.resolve_path()` is the only way a path becomes a castable file.** It rejects
+  non-files, relative paths, anything containing `://`, and any real path outside an allowlisted
+  root (`library_dir` or a local Kodi video source from `kodi.video_sources()`, symlinks
+  included). **`library.resolve_file()` is the only way to turn a file name into a path** for the
+  listing; never assemble the media path by hand.
 - **The media server serves exactly one file, per cast, at a random 32-hex-token URL path.** Only
   `GET` and `HEAD` (405 otherwise), exact path match (404 otherwise), Range supported (416 when
   unsatisfiable), one server per cast, closed on teardown.
 - **The control server binds `127.0.0.1` only.** The plugin reaches it via
-  `control.cast_file`/`stop_cast` using the port published in
+  `control.cast_path`/`stop_cast` using the port published in
   `addon_data/plugin.video.diop/control.json`. Never expose it on the LAN.
 - **The TV fetches the media directly from the library machine over LAN HTTP.** Never relay or
   decode the video on the library machine (design.md rejects Kodi playing the real file too), and

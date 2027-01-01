@@ -6,11 +6,13 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 "plugin.video.diop", "resources", "lib"))
 
+import const
 import control
 from control import ControlError, ControlServer
 
@@ -24,8 +26,8 @@ class FakeManager:
         self.stop_result = {"ok": True}
         self.cast_error = None
 
-    def cast(self, name):
-        self.cast_calls.append(name)
+    def cast(self, path, title=None, start_time=0.0):
+        self.cast_calls.append((path, title, start_time))
         if self.cast_error is not None:
             raise self.cast_error
         return self.cast_result
@@ -36,6 +38,32 @@ class FakeManager:
 
     def status(self):
         return self.state
+
+
+class CastUrlTest(unittest.TestCase):
+    def test_cast_url_encodes_the_path_and_keeps_the_parameter_order(self):
+        path = "/media/Film (2020)/A, B & C.mp4"
+        url = control.cast_url(path)
+        self.assertTrue(url.startswith(const.PLUGIN_URL + "?"))
+        query = url.split("?", 1)[1]
+        self.assertEqual(query, urllib.parse.urlencode({"mode": "cast", "path": path}))
+        params = urllib.parse.parse_qs(query)
+        self.assertEqual(list(params), ["mode", "path"])
+        self.assertEqual(params["mode"], ["cast"])
+        self.assertEqual(params["path"], [path])
+        self.assertEqual(query.count("&"), 1)
+        for needle in (" ", "(", ")", ","):
+            self.assertNotIn(needle, query)
+
+    def test_cast_url_carries_title_and_start_time_only_when_given(self):
+        path = "/media/film.mp4"
+        self.assertEqual(list(urllib.parse.parse_qs(control.cast_url(path).split("?", 1)[1])),
+                         ["mode", "path"])
+        params = urllib.parse.parse_qs(
+            control.cast_url(path, title="A Film", start_time=12.5).split("?", 1)[1])
+        self.assertEqual(list(params), ["mode", "path", "title", "start_time"])
+        self.assertEqual(params["title"], ["A Film"])
+        self.assertEqual(params["start_time"], ["12.500"])
 
 
 class ControlTest(unittest.TestCase):
@@ -56,20 +84,38 @@ class ControlTest(unittest.TestCase):
         with urllib.request.urlopen(url, timeout=5) as response:
             return json.loads(response.read().decode("utf-8"))
 
-    def test_cast_file_reaches_the_manager(self):
-        self.assertEqual(control.cast_file(self.control_json, "first video.mp4"), {"ok": True})
-        self.assertEqual(self.manager.cast_calls, ["first video.mp4"])
+    def post_cast(self, body):
+        """POST /cast; body is a payload to serialise or raw bytes; return (code, reply)."""
+        data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        url = "http://127.0.0.1:%d/cast" % self.server.port
+        request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"},
+                                         method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read().decode("utf-8"))
 
-    def test_cast_file_reports_a_service_error(self):
-        self.manager.cast_result = {"ok": False, "error": "not a file in the library directory"}
+    def test_cast_path_reaches_the_manager(self):
+        self.assertEqual(control.cast_path(self.control_json, "/media/first video.mp4",
+                                           title="First", start_time=12.5), {"ok": True})
+        self.assertEqual(self.manager.cast_calls, [("/media/first video.mp4", "First", 12.5)])
+
+    def test_cast_path_defaults_title_to_none_and_start_time_to_zero(self):
+        self.assertEqual(control.cast_path(self.control_json, "/media/first video.mp4"), {"ok": True})
+        self.assertEqual(self.manager.cast_calls, [("/media/first video.mp4", None, 0.0)])
+
+    def test_cast_path_reports_a_service_error(self):
+        self.manager.cast_result = {"ok": False,
+                                    "error": "cannot cast missing.mp4: /media/missing.mp4 is not a file"}
         with self.assertRaises(ControlError) as context:
-            control.cast_file(self.control_json, "missing.mp4")
-        self.assertIn("not a file in the library directory", str(context.exception))
+            control.cast_path(self.control_json, "/media/missing.mp4")
+        self.assertIn("is not a file", str(context.exception))
 
     def test_cast_exception_returns_an_error_and_keeps_the_server_alive(self):
         self.manager.cast_error = RuntimeError("kaboom")
         with self.assertRaises(ControlError) as context:
-            control.cast_file(self.control_json, "a.mp4")
+            control.cast_path(self.control_json, "/media/a.mp4")
         self.assertIn("kaboom", str(context.exception))
         self.assertEqual(self.get("/status"), self.manager.state)
 
@@ -81,16 +127,49 @@ class ControlTest(unittest.TestCase):
         self.manager.state = {"state": "playing", "file": "a.mp4"}
         self.assertEqual(self.get("/status"), {"state": "playing", "file": "a.mp4"})
 
-    def test_cast_without_a_file_is_rejected(self):
-        url = "http://127.0.0.1:%d/cast" % self.server.port
-        request = urllib.request.Request(url, data=b"{}", headers={"Content-Type": "application/json"},
-                                         method="POST")
-        with self.assertRaises(urllib.error.HTTPError) as context:
-            urllib.request.urlopen(request, timeout=5)
-        self.assertEqual(context.exception.code, 400)
-        body = json.loads(context.exception.read().decode("utf-8"))
-        self.assertFalse(body["ok"])
+    def test_cast_without_a_path_is_rejected(self):
+        for body in ({}, {"path": ""}, {"path": None}, {"path": 5}, {"title": "Film"}):
+            with self.subTest(body=body):
+                code, reply = self.post_cast(body)
+                self.assertEqual(code, 400)
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["error"], "missing path")
         self.assertEqual(self.manager.cast_calls, [])
+
+    def test_cast_with_an_invalid_title_is_rejected(self):
+        for title in (5, ["Film"], {"title": "Film"}, True):
+            with self.subTest(title=title):
+                code, reply = self.post_cast({"path": "/media/a.mp4", "title": title})
+                self.assertEqual(code, 400)
+                self.assertEqual(reply["error"], "invalid title")
+        self.assertEqual(self.manager.cast_calls, [])
+
+    def test_cast_accepts_a_null_title(self):
+        code, reply = self.post_cast({"path": "/media/a.mp4", "title": None})
+        self.assertEqual(code, 200)
+        self.assertTrue(reply["ok"])
+        self.assertEqual(self.manager.cast_calls, [("/media/a.mp4", None, 0.0)])
+
+    def test_cast_with_an_invalid_start_time_is_rejected(self):
+        cases = (
+            ("a numeric string", json.dumps({"path": "/media/a.mp4", "start_time": "10"}).encode()),
+            ("a boolean", json.dumps({"path": "/media/a.mp4", "start_time": True}).encode()),
+            ("a negative number", json.dumps({"path": "/media/a.mp4", "start_time": -1}).encode()),
+            ("an infinite number", b'{"path": "/media/a.mp4", "start_time": 1e400}'),
+            ("null", json.dumps({"path": "/media/a.mp4", "start_time": None}).encode()),
+        )
+        for label, body in cases:
+            with self.subTest(case=label):
+                code, reply = self.post_cast(body)
+                self.assertEqual(code, 400)
+                self.assertEqual(reply["error"], "invalid start_time")
+        self.assertEqual(self.manager.cast_calls, [])
+
+    def test_cast_start_time_absent_defaults_to_zero(self):
+        code, reply = self.post_cast({"path": "/media/a.mp4"})
+        self.assertEqual(code, 200)
+        self.assertTrue(reply["ok"])
+        self.assertEqual(self.manager.cast_calls, [("/media/a.mp4", None, 0.0)])
 
     def test_unknown_endpoint_is_404(self):
         with self.assertRaises(urllib.error.HTTPError) as context:
@@ -99,7 +178,8 @@ class ControlTest(unittest.TestCase):
 
     def test_missing_control_json_reports_the_service_is_not_running(self):
         missing = os.path.join(self.tmpdir, "missing.json")
-        for call in (lambda: control.cast_file(missing, "a.mp4"), lambda: control.stop_cast(missing)):
+        for call in (lambda: control.cast_path(missing, "/media/a.mp4"),
+                     lambda: control.stop_cast(missing)):
             with self.subTest(call=call):
                 with self.assertRaises(ControlError) as context:
                     call()
@@ -110,7 +190,7 @@ class ControlTest(unittest.TestCase):
         with open(broken, "w", encoding="utf-8") as handle:
             handle.write("{not json")
         with self.assertRaises(ControlError) as context:
-            control.cast_file(broken, "a.mp4")
+            control.cast_path(broken, "/media/a.mp4")
         self.assertEqual(str(context.exception), "Diop service is not running")
 
     def test_refused_connection_reports_the_service_is_not_running(self):
@@ -122,7 +202,7 @@ class ControlTest(unittest.TestCase):
         with open(stale, "w", encoding="utf-8") as handle:
             json.dump({"port": port}, handle)
         with self.assertRaises(ControlError) as context:
-            control.cast_file(stale, "a.mp4")
+            control.cast_path(stale, "/media/a.mp4")
         self.assertEqual(str(context.exception), "Diop service is not running")
 
 

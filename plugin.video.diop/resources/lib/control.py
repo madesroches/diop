@@ -1,8 +1,10 @@
 """Loopback control plane: the service's HTTP server and the plugin's client helpers."""
 
 import json
+import math
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -69,11 +71,20 @@ class ControlHandler(BaseHTTPRequestHandler):
     def _handle_cast(self):
         try:
             body = self._read_json()
-            name = body.get("file")
-            if not isinstance(name, str) or not name:
-                self._send_json(400, {"ok": False, "error": "missing file"})
+            path = body.get("path")
+            if not isinstance(path, str) or not path:
+                self._send_json(400, {"ok": False, "error": "missing path"})
                 return
-            result = self.manager.cast(name)
+            title = body.get("title")
+            if title is not None and not isinstance(title, str):
+                self._send_json(400, {"ok": False, "error": "invalid title"})
+                return
+            start_time = body.get("start_time", 0.0)
+            if (isinstance(start_time, bool) or not isinstance(start_time, (int, float))
+                    or not math.isfinite(start_time) or start_time < 0):
+                self._send_json(400, {"ok": False, "error": "invalid start_time"})
+                return
+            result = self.manager.cast(path, title=title, start_time=float(start_time))
         except Exception as error:
             self.log("diop: control /cast failed: %s" % error, "error")
             result = {"ok": False, "error": str(error)}
@@ -199,9 +210,20 @@ def _error_text(body):
     return None
 
 
-def cast_file(control_json_path, name):
-    """Ask the service to cast name; return the service reply or raise ControlError."""
-    result = _request(control_json_path, "POST", "/cast", {"file": name}, const.CAST_REQUEST_TIMEOUT)
+def cast_url(path, title=None, start_time=None):
+    """Return the plugin:// URL that casts path, with the optional title and resume offset."""
+    params = {"mode": "cast", "path": path}
+    if title:
+        params["title"] = title
+    if start_time:
+        params["start_time"] = "%.3f" % start_time
+    return const.PLUGIN_URL + "?" + urllib.parse.urlencode(params)
+
+
+def cast_path(control_json_path, path, title=None, start_time=0.0):
+    """Ask the service to cast path at start_time; return the reply or raise ControlError."""
+    payload = {"path": path, "title": title, "start_time": start_time}
+    result = _request(control_json_path, "POST", "/cast", payload, const.CAST_REQUEST_TIMEOUT)
     if not result.get("ok"):
         raise ControlError(result.get("error") or "Diop could not start the cast")
     return result

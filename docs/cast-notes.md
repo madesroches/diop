@@ -36,8 +36,9 @@ placeholder sections the measurements and the two cheap experiments fill in on r
   below: `LAUNCH` must carry a `requestId`.
 - `urn:x-cast:com.google.cast.media` (to the app's `transportId`) — `LOAD` with `media.contentId`
   (the LAN URL), `media.contentType`, `media.streamType: "BUFFERED"`,
-  `media.metadata: {"metadataType": 0, "title": ...}`, `autoplay: true`, `currentTime: 0`;
-  `STOP` with `mediaSessionId`. Replies and updates are `MEDIA_STATUS` with
+  `media.metadata: {"metadataType": 0, "title": ...}`, `autoplay: true`, `currentTime` = the
+  resume offset (`0` unless the cast was started mid-file; see "Resume offset (LOAD currentTime)"
+  below), and `STOP` with `mediaSessionId`. Replies and updates are `MEDIA_STATUS` with
   `status[].mediaSessionId`, `playerState`, `idleReason`, `currentTime`, and for the Default Media
   Receiver also `extendedStatus`. See "Transient IDLE after LOAD" below.
 
@@ -85,6 +86,23 @@ instead and the contradiction is logged (`session.py` at `info`:
 itself `IDLE`) still tears down, and there is no load deadline: a receiver stuck at `LOADING` keeps
 the session alive until the user stops it, while heartbeat and disconnect handling still end a cast
 whose connection dies.
+
+## Resume offset (LOAD currentTime)
+
+`LOAD` carries the start offset in `currentTime`, with no `SEEK` request after it:
+`mode=cast&start_time=<seconds>` and `mode=cast-current` (Kodi's `Player.GetProperties` position)
+both pass it to `CastSession.start()`, and `tools/cast_probe.py --start-time SECONDS` sends the same
+field so the receiver's behaviour can be measured in one command:
+
+    python tools/cast_probe.py 192.168.2.157 /path/file.mp4 --start-time 20
+
+Fill in from the live run on the Google TV Streamer (`192.168.2.157`, from Windows Python because
+WSL2's NAT address is not reachable from the TV):
+
+- `LOAD` payload sent (`currentTime 20`):
+- Observed `MEDIA_STATUS` `currentTime` (≥ 20 means the receiver honours the offset):
+- Observed `Player.Open` with the plugin URL (`plugin://plugin.video.diop/?mode=cast&path=…`,
+  percent-encoded) through Kodi's web server `http://127.0.0.1:8080/jsonrpc`:
 
 ## Remux to MP4 (H.264 + AC-3)
 

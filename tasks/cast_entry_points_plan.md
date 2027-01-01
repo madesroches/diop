@@ -169,6 +169,9 @@ It returns the real path. `library.resolve_file(library_dir, name)` stays as-is 
 - `cast-current` stops Kodi's local player once the TV has accepted the cast, and leaves it playing when the cast fails.
 - The context-menu item is a script inside the add-on that runs the `plugin://` URL; Kodi resolves an item's `library` relative to the add-on directory.
 - The resume offset rides in `LOAD`'s `currentTime` only, with no `SEEK` request; if the Streamer turns out to ignore it (Manual Verification step 1), the fallback is one `SEEK` request after the `LOAD` reply.
+- Implementation: `/cast` answers 400 `invalid start_time` for an explicit `start_time: null` (only an absent field defaults to `0.0`), because the plan names `null` as acceptable for `title` only; `control.cast_path` always sends a number.
+- Implementation: `_cast_current` treats a `playing_target()` without a path (a failed `Player.GetItem`) as "nothing playing" rather than sending an empty path to `/cast`.
+- Implementation: the live measurements for the resume offset and the `Player.Open` plugin URL could not be taken here (no physical Streamer, no running Kodi), so `docs/cast-notes.md` records the probe command and leaves the observed values as placeholders, like the document's other experiment sections; Manual Verification steps 1–4 are skipped for the same reason.
 
 ## Documentation
 

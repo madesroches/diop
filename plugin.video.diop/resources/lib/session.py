@@ -1,6 +1,7 @@
 """One cast from request to teardown: media server, Cast client, state machine."""
 
 import json
+import os
 import shutil
 import threading
 import time
@@ -20,8 +21,9 @@ class CastSession:
     """Owns one cast: the LAN media server, the Cast connection and the receiver session."""
 
     def __init__(self, library_dir, device_host, bind_host="", log=None, client_factory=CastClient,
-                 ffmpeg=const.DEFAULT_FFMPEG, prepare=None):
+                 ffmpeg=const.DEFAULT_FFMPEG, prepare=None, roots=None):
         self.library_dir = library_dir
+        self._roots = roots or (lambda: [library_dir] if library_dir else [])
         self.device_host = device_host
         self.bind_host = bind_host
         self._log_fn = log or _silent
@@ -63,20 +65,23 @@ class CastSession:
         with self._lock:
             return {"state": self._state, "file": self._file}
 
-    def start(self, file_name):
-        """Cast file_name to the configured device; raise CastError when it fails or is aborted."""
+    def start(self, path, title=None, start_time=0.0):
+        """Cast path to the configured device; raise CastError when it fails or is aborted."""
+        name = os.path.basename(path) if isinstance(path, str) and path else path
         try:
-            path = library.resolve_file(self.library_dir, file_name)
+            resolved = library.resolve_path(self._roots(), path)
         except ValueError as error:
-            self._log("diop: invalid file %r: %s" % (file_name, error), "error")
+            self._log("diop: invalid path %r: %s" % (path, error), "error")
             self._set_state(const.STATE_FAILED)
-            raise CastError(str(error))
+            raise CastError("cannot cast %s: %s" % (name, error))
         with self._lock:
-            self._file = file_name
-        self._log("diop: casting %s to %s" % (file_name, self.device_host))
+            self._file = name
+        self._log("diop: casting %s to %s%s" % (name, self.device_host,
+                                                ", resuming at %ss" % start_time
+                                                if start_time > 0 else ""))
         self._set_state(const.STATE_CONNECTING)
         try:
-            self._run_start(path, file_name)
+            self._run_start(resolved, name, title, start_time)
         except CastError as error:
             self._handle_start_failure(str(error))
             raise
@@ -85,7 +90,7 @@ class CastSession:
             self._handle_start_failure(message)
             raise CastError(message)
 
-    def _run_start(self, path, file_name):
+    def _run_start(self, path, name, title, start_time):
         try:
             prepared = self._prepare(path, ffmpeg=self._ffmpeg, log=self._log_fn,
                                      should_abort=self._abort_event.is_set)
@@ -102,7 +107,7 @@ class CastSession:
             self._media_server = server
         server.start()
         content_id = "http://%s:%d%s" % (lan_ip, server.port, server.url_path)
-        self._log("diop: serving %s at %s" % (file_name, content_id))
+        self._log("diop: serving %s at %s" % (name, content_id))
 
         self._check_abort()
         client = self._client_factory(self.device_host, on_status=self._on_status,
@@ -145,10 +150,10 @@ class CastSession:
                 "contentId": content_id,
                 "contentType": content_type,
                 "streamType": "BUFFERED",
-                "metadata": {"metadataType": 0, "title": file_name},
+                "metadata": {"metadataType": 0, "title": title or name},
             },
             "autoplay": True,
-            "currentTime": 0,
+            "currentTime": start_time,
         }, const.MEDIA_STATUS_TIMEOUT)
         media_session_id = None
         for status in (reply.get("status") or []):
@@ -410,7 +415,7 @@ class SessionManager:
     """Holds the single active cast session."""
 
     def __init__(self, library_dir, device_host, bind_host="", log=None, client_factory=CastClient,
-                 ffmpeg=const.DEFAULT_FFMPEG, prepare=None):
+                 ffmpeg=const.DEFAULT_FFMPEG, prepare=None, roots=None):
         self.library_dir = library_dir
         self.device_host = device_host
         self.bind_host = bind_host
@@ -418,18 +423,20 @@ class SessionManager:
         self._client_factory = client_factory
         self._ffmpeg = ffmpeg
         self._prepare = prepare
+        self._roots = roots
         self._lock = threading.Lock()
         self._cast_lock = threading.Lock()
         self._active = None
 
-    def cast(self, file_name):
-        """Start a cast, stopping the active one first; return {"ok": bool, "error"?: str}."""
+    def cast(self, path, title=None, start_time=0.0):
+        """Start a cast of path at start_time, stopping the active one first."""
+        name = os.path.basename(path) if isinstance(path, str) and path else path
         with self._cast_lock:
             with self._lock:
                 previous = self._active
             session = CastSession(self.library_dir, self.device_host, bind_host=self.bind_host,
                                   log=self._log_fn, client_factory=self._client_factory,
-                                  ffmpeg=self._ffmpeg, prepare=self._prepare)
+                                  ffmpeg=self._ffmpeg, prepare=self._prepare, roots=self._roots)
             with self._lock:
                 self._active = session
             if previous is not None:
@@ -438,12 +445,12 @@ class SessionManager:
                 except Exception as error:
                     self._log_fn("diop: stopping the previous cast failed: %s" % error, "warning")
             try:
-                session.start(file_name)
+                session.start(path, title=title, start_time=start_time)
             except Exception as error:
                 with self._lock:
                     if self._active is session:
                         self._active = None
-                self._log_fn("diop: cast of %s failed: %s" % (file_name, error), "error")
+                self._log_fn("diop: cast of %s failed: %s" % (name, error), "error")
                 return {"ok": False, "error": str(error)}
             return {"ok": True}
 

@@ -23,12 +23,14 @@ model; the add-on works around them rather than solving them (see Playback).
 
 - **Kodi add-on** (`plugin.video.diop`), Python 3, on the library machine. It is the whole app:
   it serves the media over LAN HTTP, drives the receiver over Cast v2, and keeps Kodi's player
-  state so a remote (Yatse) works. One add-on with two entry points: the plugin source
-  (`default.py`) for the listing and the play/stop actions, and a service (`service.py`, started
-  at Kodi startup) that owns the media HTTP server and the Cast session. They talk over a
-  loopback-only HTTP control server (`127.0.0.1:0`) whose port the service publishes in
-  `addon_data/plugin.video.diop/control.json`: `/cast` blocks until the receiver acknowledges
-  `LOAD` (or fails), so Kodi can tell the user whether the cast started.
+  state so a remote (Yatse) works. One add-on with three entry points: the plugin source
+  (`default.py`) for the listing and the cast/stop actions, the context-menu script (`context.py`)
+  for "Play on the living-room TV", and a service (`service.py`, started at Kodi startup) that owns
+  the media HTTP server and the Cast session. They talk over a loopback-only HTTP control server
+  (`127.0.0.1:0`) whose port the service publishes in
+  `addon_data/plugin.video.diop/control.json`: `/cast` takes a path, an optional title and an
+  optional resume offset and blocks until the receiver acknowledges `LOAD` (or fails), so Kodi can
+  tell the user whether the cast started.
 - **TV**: Google TV Streamer running the built-in Cast Default Media Receiver. Nothing is
   installed or modified on it.
 - The picture is on the TV only; the library machine does not decode the video (see Control).
@@ -38,11 +40,16 @@ model; the add-on works around them rather than solving them (see Playback).
 ## Target and toolchain
 
 - Kodi 21+ (Python 3). Add-on id `plugin.video.diop`, extension points
-  `xbmc.python.pluginsource` with `provides video` (library `default.py`) and `xbmc.service`
-  (library `service.py`, `start="startup"`), both `xbmc.python` 3.0.0. A context-menu item ("Play
-  on the living-room TV") on library videos is the primary entry point, with the same action from
-  the add-on's own listing if Kodi does not hand the add-on the library path reliably; the proof of
-  concept implements the listing only.
+  `xbmc.python.pluginsource` with `provides video` (library `default.py`), `xbmc.service` (library
+  `service.py`, `start="startup"`) and `kodi.context.item` (library `context.py`), all
+  `xbmc.python` 3.0.0. One cast action — `plugin://plugin.video.diop/?mode=cast&path=…` — is the
+  seam every caller uses: the add-on's own listing, the "Play on the living-room TV" context-menu
+  item (a `kodi.context.item` menu entry that reads `sys.listitem` and runs the plugin URL),
+  a keymap / Yatse custom command / JSON-RPC `Player.Open`, and `mode=cast-current`, which casts the
+  item Kodi is playing at its `currentTime` and then stops Kodi's player. The cast request carries
+  a file path, so the trust boundary is an allowlist of roots (`library_dir` plus Kodi's local
+  video sources from `Files.GetSources`) enforced by `library.resolve_path()`; an SMB/UPnP library
+  path is refused, because the media server serves local files only.
 - No native code in the add-on; pure Python standard library only. The Cast protocol needs a
   few lines of protobuf wire format for the message envelope and JSON payloads — too small to
   justify vendoring pychromecast with protobuf, zeroconf and casttube into a Kodi add-on.
@@ -64,7 +71,9 @@ model; the add-on works around them rather than solving them (see Playback).
   being cast. No loopback on the TV, no relay of bytes through Kodi.
 - Cast session: Default Media Receiver (`CC1AD845`); `LOAD` with `contentId` = the LAN URL,
   then `PLAY` / `PAUSE` / `SEEK` / `STOP` on the media transport. The proof of concept sends only
-  `LOAD` and `STOP`; the transport commands come with the player-state work.
+  `LOAD` and `STOP`; the transport commands come with the player-state work. `LOAD` carries the
+  resume offset in `currentTime` (0 unless the caller asked for one: `mode=cast`'s `start_time` or
+  `mode=cast-current`, which reads Kodi's `Player.GetProperties` position), with no `SEEK` after it.
 - Format reality: the receiver's documented containers are MP4, WebM and MP2T, audio
   AAC/MP3/Opus/Vorbis/FLAC/WAV (AC-3/E-AC-3 only as passthrough), and the Streamer decodes
   H.264, HEVC Main/Main10, VP9 and AV1 up to 4K60. No MKV, no DTS. Kodi libraries are mostly MKV
@@ -111,7 +120,8 @@ model; the add-on works around them rather than solving them (see Playback).
   (served by the same add-on HTTP server); it then mirrors Kodi's player state to the Cast
   session (play/pause/seek/stop) and corrects drift, and mirrors Cast-side pause/resume/seek back
   to Kodi. Deferred: the proof of concept calls `setResolvedUrl(handle, False, ...)` after casting
-  and keeps no player.
+  — only when Kodi supplied a real handle (`handle >= 0`; `RunPlugin` and `Player.Open` pass none)
+  — and keeps no player.
 - Rejected: letting Kodi play the real file too. It gives perfect player state for free, but the
   library machine would decode and render the video beside the TV, and the two clocks still drift.
 

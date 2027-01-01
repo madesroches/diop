@@ -5,6 +5,8 @@ import os
 ADDON_ID = "plugin.video.diop"
 ADDON_NAME = "Diop"
 USER_AGENT = "diop/0.1"
+# The add-on's one cast action lives under this URL prefix: mode=cast&path=...
+PLUGIN_URL = "plugin://" + ADDON_ID + "/"
 
 # Cast v2 identifiers and namespaces.
 SENDER_ID = "sender-0"
