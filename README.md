@@ -20,8 +20,6 @@ be, through a relay when it has to be.
 
 - [iroh-live](https://github.com/n0-computer/iroh-live) — media over QUIC over iroh, with an Android
   demo app. Early tech preview.
-- [Mydia](https://github.com/getmydia/mydia) — a self-hosted media suite whose Android TV player
-  already streams over iroh. Read for design; it is AGPL-3.0, so no code from it goes here.
 
 ## License
 
