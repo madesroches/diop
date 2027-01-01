@@ -48,11 +48,12 @@ If `control.json` is missing or the connection is refused, the plugin notifies
 
 ### Listing and actions (`default.py`)
 
-`mode=list` (default): read `library_dir`; if empty, notify "Set the library directory in Diop
-settings" and return an empty listing. Scan the directory non-recursively: regular files (no
-directories, no dotfiles) whose extension is in `.mp4 .m4v .webm .ts .mov` (case-insensitive),
-sorted by name. Add a first item "Stop casting" (`?mode=stop`), then one `isFolder=False` item
-per file (`?mode=play&file=<urlencoded name>`). Finish with `xbmcplugin.endOfDirectory`.
+`mode=list` (default): read `library_dir`; if it is empty, missing or unreadable, notify "Set the
+library directory in Diop settings" and return an empty listing. Scan the directory
+non-recursively: regular files (no directories, no dotfiles) whose extension is in `.mp4 .m4v
+.webm .ts .mov` (case-insensitive), sorted by name. Add a first item "Stop casting"
+(`?mode=stop`), then one `isFolder=False` item per file (`?mode=play&file=<urlencoded name>`).
+Finish with `xbmcplugin.endOfDirectory`.
 
 `mode=play`: reject a `file` that contains a path separator or does not resolve to a regular file
 directly inside `library_dir`; `POST /cast`; notify "Casting <name> to <device_name>" (or the
@@ -105,7 +106,8 @@ Wire framing: 4-byte big-endian length, then the `CastMessage` protobuf. The fie
 envelope="full")` (`envelope="minimal"` omits `protocol_version` and `payload_type`, the variant
 the probe's `--envelope minimal` needs) and `decode(frame)` (walks tags, handles wire types 0 and
 2, returns a dict keyed by field number with `payload_utf8` decoded to `str`, skips unknown
-fields, raises `ProtoError` on truncation). Varint encoding/decoding is shared.
+fields, raises `ProtoError` on truncation or on a tag whose wire type is neither 0 nor 2). Varint
+encoding/decoding is shared.
 
 Namespaces and JSON payloads:
 
@@ -180,12 +182,15 @@ teardown with `none` for each value not observed.
 
 `MEDIA_STATUS` handling: `PLAYING`/`BUFFERING`/`PAUSED` update state; `IDLE` (any reason) ends
 the cast — log `idleReason` (`FINISHED`, `CANCELLED`, `ERROR`, `INTERRUPTED`), send receiver `STOP`
-with `sessionId` so the TV returns to idle, close the media server and the socket.
+with `sessionId` so the TV returns to idle, close the media server and the socket. While the
+session is `stopping`, the `IDLE` handler only logs: it sends no receiver `STOP` and closes
+nothing, because `stop()` owns that teardown.
 
-`stop()`: send media `STOP` with `mediaSessionId`, wait up to 5 s for `IDLE` best-effort, send
-receiver `STOP` with `sessionId`, close server and socket. Idempotent. A heartbeat timeout or
-socket error does the same teardown, logs the failure and moves to `failed`; the service stays
-alive.
+`stop()`: move to `stopping`, send media `STOP` with `mediaSessionId`, wait up to 5 s for `IDLE`
+best-effort, send receiver `STOP` with `sessionId`, close server and socket. Idempotent. Teardown
+is single-shot, so socket errors after teardown has begun are ignored and `stop()` ends in `idle`.
+A heartbeat timeout or socket error outside `stop()` does the same teardown, logs the failure and
+moves to `failed`; the service stays alive.
 
 Starting a cast while another is active first stops the active one. A fresh cast always opens a
 new connection, a new server, a new token; `LAUNCH` then `LOAD` replaces any previous media, so a
@@ -220,8 +225,7 @@ other `lib` module imports with plain Python 3 and the tests run outside
 Kodi with fakes injected. Only `default.py` and `service.py` call it: they read the settings and
 the add-on-data path and pass the settings values (`library_dir`, `device_host`, `bind_host`) and
 the `control.json` path into `SessionManager`, `CastSession` and the control helpers as plain
-arguments, so no other `lib` module imports `kodi`. The entry-point scripts import
-`xbmcplugin`/`xbmcgui`/`xbmc` directly.
+arguments. The entry-point scripts import `xbmcplugin`/`xbmcgui`/`xbmc` directly.
 
 ### Probe tool for the cheap experiments (`tools/cast_probe.py`)
 
@@ -281,7 +285,8 @@ docs/cast-notes.md
    exposes `port` and `url_path`).
 7. `resources/lib/cast.py`: `CastClient` with connect/send/request/close, reader and heartbeat
    threads, status and disconnect callbacks, `CastError`.
-8. `resources/lib/library.py`: `list_videos(dir)` and `resolve_file(dir, name)`.
+8. `resources/lib/library.py`: `list_videos(dir)` (an empty listing when `dir` is missing or
+   unreadable) and `resolve_file(dir, name)`.
 9. `resources/lib/session.py`: `CastSession` and `SessionManager` as specified above.
 
 ### Phase 3 — Kodi entry points and control plane
@@ -333,9 +338,7 @@ docs/cast-notes.md
 - **Listing only the extensions the Default Media Receiver documents, plus `.mov`** (`.mp4 .m4v
   .webm .ts .mov`, where `.mov` is an unverified MP4-family guess): MKV and other files are hidden
   until remux exists; the probe tool covers the MKV/HEVC experiment without widening the listing.
-- **stdlib `unittest` instead of pytest** (not installed here, and no dev dependency is wanted):
-  the `lib` modules take injected dependencies and avoid `xbmc` imports so tests run with plain
-  `python3`.
+- **stdlib `unittest` instead of pytest** (not installed here, and no dev dependency is wanted).
 
 ## Documentation
 
@@ -363,7 +366,8 @@ Automated, run from the repo root with `python3 -m unittest discover -s tests -v
   `Content-Length: 0`; malformed and multi-range headers → full 200; wrong path / stale token →
   404; POST → 405; HEAD returns headers without body; `Content-Type` per extension.
 - `test_library.py`: extension filter and sort; directories and dotfiles skipped; names with
-  spaces and non-ASCII; `resolve_file` rejects `..`, separators and absent files.
+  spaces and non-ASCII; missing or unreadable library dir → empty listing; `resolve_file` rejects
+  `..`, separators and absent files.
 - `test_session.py` with a fake cast client implementing the same `CastClient` surface:
   `start` → `LOAD` → `PLAYING` → `IDLE(FINISHED)` closes the server and sends receiver `STOP`;
   `stop()` sends media `STOP` then receiver `STOP` and is idempotent; `start` while active stops
@@ -404,11 +408,3 @@ Not automated (needs the real Streamer and the LAN), see Manual Verification.
 7. **Envelope-fields experiment.** Repeat a probe cast with `--connect-payload bare` and with
    `--envelope minimal`; record which variants the Streamer accepts into `docs/cast-notes.md`.
    Not automated: same receiver dependency.
-
-## Open Questions
-
-- Does the Streamer accept a bare `{"type": "CONNECT"}` and how few `CastMessage` fields it
-  tolerates — answered by Manual Verification 7; the implementation writes the full envelope until
-  then.
-- Exact latency values and what the receiver reports in `MEDIA_STATUS` — answered by Manual
-  Verification 2 and 5; `currentTime > 0` is the chosen first-frame proxy.
