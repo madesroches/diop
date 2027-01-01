@@ -92,7 +92,9 @@ which is what `docs/cast-notes.md`'s measurement sections are waiting for.
    `info` log line for an ignored `IDLE`.
 3. `tools/cast_probe.py`: use the helper in `Probe.on_status`, with the same log line.
 4. `tests/test_session.py`: add the regression and rule tests listed in Testing Strategy.
-5. `tests/test_cast_probe.py`: add the probe `on_status` tests listed in Testing Strategy.
+5. `tests/test_cast_probe.py` (new file): add `tools/` to `sys.path` before importing `cast_probe`, as
+   `tests/test_repo_build.py` and `tests/test_check_release.py` do, then add the probe `on_status`
+   tests listed in Testing Strategy.
 6. `docs/cast-notes.md`: record the measured `LOAD` reply quirk and where diop resolves it.
 7. Run `python3 -m unittest discover -s tests -v` from the repo root.
 8. Cast a real video to the Streamer with the fixed code (Manual Verification) before calling the
@@ -104,7 +106,8 @@ which is what `docs/cast-notes.md`'s measurement sections are waiting for.
 - `plugin.video.diop/resources/lib/session.py`
 - `tools/cast_probe.py`
 - `tests/test_session.py`
-- `tests/test_cast_probe.py`
+- `tests/test_cast_probe.py` (new file: adds `tools/` to `sys.path` before importing `cast_probe`, as
+  `tests/test_repo_build.py` and `tests/test_check_release.py` do)
 - `docs/cast-notes.md`
 
 ## Trade-offs
@@ -149,9 +152,11 @@ Automated, run from the repo root with `python3 -m unittest discover -s tests -v
     an ignored `IDLE` still sends media `STOP` then receiver `STOP` and ends `idle`, asserted
     explicitly in a second session in that same test.
   - Existing start/stop/abort tests continue to pass unchanged.
-- `tests/test_cast_probe.py`: builds `Probe("192.168.2.157", "Big.Eyes.2014.mp4")` and calls
-  `on_status` with the issue's `IDLE` + `extendedStatus LOADING` entry, asserting `probe.idle` stays
-  clear, and with a terminal `IDLE`/`idleReason "FINISHED"` entry, asserting `probe.idle` is set.
+- `tests/test_cast_probe.py` (new file, adds `tools/` to `sys.path` before `from cast_probe import
+  Probe`, as `tests/test_repo_build.py` and `tests/test_check_release.py` do): builds
+  `Probe("192.168.2.157", "Big.Eyes.2014.mp4")` and calls `on_status` with the issue's `IDLE` +
+  `extendedStatus LOADING` entry, asserting `probe.idle` stays clear, and with a terminal
+  `IDLE`/`idleReason "FINISHED"` entry, asserting `probe.idle` is set.
 
 ## Manual Verification
 
@@ -176,8 +181,3 @@ is run from WSL on the Windows box, where `192.168.2.157` is reachable and the l
 If step 1 still ends without playback, the cast log shows where it stopped (no further
 `MEDIA_STATUS` after the `LOAD` reply means the receiver never fetched the file, which the
 `diop: media <client> - "GET ..."` debug lines confirm with Kodi debug logging on).
-
-## Open Questions
-
-- Should a session that only ever receives `IDLE` + `extendedStatus LOADING` eventually time out
-  instead of staying `loading` until the user stops it?
