@@ -77,13 +77,10 @@ stream. A file with no video stream at all is refused.
 Subtitles are classified only to decide remux-vs-refuse: an MKV whose subtitle streams are all
 unsupported is refused (the issue's "PGS-only" case), while a file cast as-is is never refused for
 its subtitles — an `.mp4` carrying `mov_text`, or a `.ts` carrying DVB/teletext subtitles, casts as
-it does today. In this change no subtitle track is carried to the TV — an SRT→WebVTT sidecar needs
-a second URL on the media server, which the one-file-per-cast rule forbids without a design change
-(recorded as deferred).
+it does today.
 
 Refusal messages are one user-readable line each (they surface as a Kodi notification from
-`default.py:43` and as the `/cast` reply error), always naming the file, the offending codec by
-label and what would be needed:
+`default.py:43` and as the `/cast` reply error), always naming the file and what would be needed:
 
 - `cannot cast <name>: video codec MPEG-2 is not decoded by the TV (H.264, HEVC, VP9, VP8 and AV1 are)`
 - `cannot cast <name>: audio codec DTS is not supported by the TV and diop does not transcode (AAC, AC-3, E-AC-3, MP3, Opus, Vorbis and FLAC are)`
@@ -95,11 +92,16 @@ label and what would be needed:
   settings` when `ffprobe` was not found
 - `cannot cast <name>: could not inspect the file with ffprobe (<probe error>)` when the probe
   failed for any other reason
+- `cannot cast <name>: ffmpeg was not found; install ffmpeg or set its path in Diop settings` when
+  ffmpeg is missing
+- `cannot cast <name>: ffmpeg could not be run at <path>; install ffmpeg or set its path in Diop
+  settings` when ffmpeg cannot be started for another reason
+- `cannot cast <name>: cast aborted while remuxing` when the cast was stopped during the remux
 - `cannot cast <name>: <ffmpeg's own error line>` when the remux itself fails
 
-Friendly labels (`hdmv_pgs_subtitle` → PGS, `dts` → DTS, `dvd_subtitle`/`dvdsub` → VobSub,
-`mpeg2video` → MPEG-2, `ass` → ASS, …) with the raw ffprobe `codec_name` as the fallback for
-anything unknown.
+Friendly labels (`hdmv_pgs_subtitle` → PGS, `dca` → DTS with `dts` as an alias,
+`dvd_subtitle`/`dvdsub` → VobSub, `mpeg2video` → MPEG-2, `ass` → ASS, …) with the raw ffprobe
+`codec_name` as the fallback for anything unknown.
 
 ### New module `plugin.video.diop/resources/lib/format.py`
 
@@ -143,14 +145,14 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   ```
 
   Absolute stream indices from ffprobe (cover art and unsupported tracks are excluded by the map
-  itself), `-tag:v hvc1` only for HEVC, `-sn -dn` drops subtitles and data, `+faststart` puts the
-  moov atom in front so the receiver reads the exact duration without seeking to the end.
+  itself), `-tag:v hvc1` only for HEVC, `-sn -dn` drops subtitles and data.
 - `remux(plan, destination, ffmpeg=..., log=None, should_abort=None, popen=subprocess.Popen,
   poll_interval=0.2)` → runs `remux_command` via `popen` (injectable) with
   `creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)` (0 on POSIX) so no console window
   appears on Windows; the fake `popen` in tests must accept those kwargs. It polls `communicate` in
   `poll_interval` slices so `should_abort()` (the session's `_abort_event.is_set`) terminates
-  ffmpeg and raises `FormatError("cast aborted while remuxing <name>")`; `FileNotFoundError` from
+  ffmpeg, waits for it (killing it after a short timeout) and raises
+  `FormatError("cast aborted while remuxing <name>")`; `FileNotFoundError` from
   `popen` → `FormatError` saying ffmpeg was not found and naming `ffmpeg` plus the settings
   hint, any other `OSError` → the same `FormatError` saying it could not be run; a non-zero exit
   → `FormatError("ffmpeg could not remux <name>: <last stderr line>")`. Logs at `info`
@@ -160,7 +162,8 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   or raises `FormatError` with the refusal message. `PLAY` → `Prepared(path, content_type, None)`.
   `REMUX` → `tempfile.mkdtemp(prefix="diop-remux-")`, destination
   `<temp dir>/<source stem>.mp4` (so the media URL and logs keep the film's name), `remux(...)`,
-  and the temp dir removed again if the remux raises; then
+  and the temp dir removed again if the remux raises, the `shutil.rmtree` inside a `try`/`except
+  Exception` that logs at `debug` like `_close_resources`'s; then
   `Prepared(destination, "video/mp4", temp dir)`.
 
 `<name>` in every refusal and remux message is `os.path.basename(path)`, so a notification never
@@ -170,7 +173,8 @@ carries the library directory.
 
 - `CastSession.__init__` gains `ffmpeg=const.DEFAULT_FFMPEG` and `prepare=None` (default
   `format.prepare`), stored as `self._ffmpeg` / `self._prepare` — the same injected-collaborator
-  seam as `client_factory`. `SessionManager.__init__` passes both through unchanged.
+  seam as `client_factory`. `SessionManager.__init__` gains and stores both parameters, and
+  `SessionManager.cast` forwards them to `CastSession`.
 - `_run_start` (`session.py:82`) starts with:
 
   ```python
@@ -255,7 +259,7 @@ carries the library directory.
   (`remux_command` and `prepare`) and a `video/mp2t` content type.
 - **Whole-file remux before `LOAD`** rather than serving ffmpeg's growing output: the media server
   takes a fixed size at construction and Range must be exact; the cost is that `/cast` blocks for
-  the copy's duration (hence the 600 s timeout) instead of streaming while it writes.
+  the copy's duration instead of streaming while it writes.
 - **`tempfile.mkdtemp` rather than a directory under the add-on data dir**: no new path plumbing
   through `CastSession`, and the OS reclaims anything a crash leaves behind; the cost is that a
   crashed remux's leftovers sit in the system temp directory until reboot.
@@ -307,14 +311,14 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
     VP9+Opus → `play`/`video/webm`; ts H.264+MP3 → `play`/`video/mp2t`; ts H.264+MP3 with a DVB
     subtitle → `play`; `film.MKV` H.264+AC-3 → `remux`; `film.MP4` H.264+AAC → `play`; mkv
     H.264+AC-3 → `remux`/`video/mp4` with the right stream indices; mkv HEVC+AAC → `remux` (HEVC);
-    mkv H.264 with audio `[dts, ac3]` → `remux` picking the AC-3 index; mkv H.264 + cover-art
+    mkv H.264 with audio `[dca, ac3]` → `remux` picking the AC-3 index; mkv H.264 + cover-art
     video stream + real video stream → remux maps the real video index; mkv video-only (no audio)
-    → `remux` with `audio is None`; mkv H.264+DTS-only → `refuse`, reason naming the file and
-    `DTS`; mkv H.264+AC-3+PGS-only subtitles → `refuse`, reason naming `PGS`; mkv H.264+AC-3+SRT
-    subtitle → `remux`; mkv H.264+AC-3+WebVTT subtitle → `remux`; mkv H.264+Vorbis-only →
-    `refuse`; mkv VP8 video → `refuse`; mkv MPEG-2 video → `refuse` naming `MPEG-2`; mkv with no
-    video stream → `refuse`; `.avi` → `refuse` naming the file type; every refusal reason names the
-    file and not the library directory.
+    → `remux` with `audio is None`; mkv H.264+DTS-only (audio codec `dca`) → `refuse`, reason
+    naming the file and `DTS`; mkv H.264+AC-3+PGS-only subtitles → `refuse`, reason naming `PGS`;
+    mkv H.264+AC-3+SRT subtitle → `remux`; mkv H.264+AC-3+WebVTT subtitle → `remux`; mkv
+    H.264+Vorbis-only → `refuse`; mkv VP8 video → `refuse`; mkv MPEG-2 video → `refuse` naming
+    `MPEG-2`; mkv with no video stream → `refuse`; `.avi` → `refuse` naming the file type; every
+    refusal reason names the file and not the library directory.
   - probe failure fallback: a `probe` raising `FormatError` gives `play` for `.mp4`/`.webm`/`.ts`
     and `refuse` for `.mkv`, with the "remuxing MKV needs ffprobe; install ffmpeg or set its path in
     Diop settings" wording when the error is the probe's not-found one and "could not inspect the
@@ -356,8 +360,9 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   - the `make_session` helper (`tests/test_session.py:156`) and the two `SessionManager(...)`
     sites (`:346`, `:363`) gain a `play`-style passthrough fake `prepare` accepting `ffmpeg=`,
     `log=` and `should_abort=` (`SessionManager.cast` forwards only `bind_host`, `log` and
-    `client_factory` today, so it needs the same `prepare` pass-through as `ffmpeg`), so the
-    existing tests keep using `const.content_type_for` and never spawn `ffprobe`.
+    `client_factory` today, so `ffmpeg` and `prepare` are new parameters on `SessionManager` too
+    and both must be forwarded from `cast`), so the existing tests keep using
+    `const.content_type_for` and never spawn `ffprobe`.
 - `tests/test_library.py`: the extension-filter test now expects `y.mkv` in the listing
   (`const.LIBRARY_EXTENSIONS`), while `noext`, `z.txt` and dotfiles stay out; add a `subTest`-style
   case that `.MKV` (uppercase) is listed too.
@@ -410,6 +415,3 @@ does not need one.
    Not automated: needs the physical Streamer and a reachable ffmpeg.
 
 ## Open Questions
-
-- None blocking: the ffmpeg policy and target container are decided in Design. Subtitle sidecars
-  (SRT→WebVTT) and transcoding for DTS/PGS-only files stay deferred (see Decisions).
