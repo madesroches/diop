@@ -1,3 +1,6 @@
+v0.3.1
+- Increment the last version component on every PR so the copy installed in Kodi auto-updates on
+  the next repository refresh while testing.
 v0.3.0
 - One cast action, `plugin://plugin.video.diop/?mode=cast&path=...`, reachable from the add-on
   listing, a "Play on the living-room TV" video context-menu item (`context.py`), a keymap / Yatse

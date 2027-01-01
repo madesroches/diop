@@ -120,10 +120,13 @@ code generation.
 - **Device facts are recorded, then pinned.** New measurements on the Streamer go into
   `docs/cast-notes.md` (payload + timing) and get a regression test reproducing that exact payload
   — see the `IDLE` + `extendedStatus LOADING` path and the `requestId`/LAUNCH behaviour.
-- **Every PR bumps the version**: `version` in `plugin.video.diop/addon.xml` plus the matching
-  `vX.Y.Z` entry at the **top** of `plugin.video.diop/changelog.txt`
-  (`RealRepoCheckReleaseTest` asserts the repo satisfies `check_release.py`). Merging publishes
-  nothing; only a `v*` tag deploys the Pages site.
+- **Every PR bumps the last version component**: each PR increments the patch number of the
+  add-on's version (`0.3.0` -> `0.3.1`, `0.3.1` -> `0.3.2`, ...) — `version` in
+  `plugin.video.diop/addon.xml` plus the matching `vX.Y.Z` entry at the **top** of
+  `plugin.video.diop/changelog.txt` — so the copy installed in Kodi sees a newer version and
+  auto-updates on the next repository refresh while testing (`RealRepoCheckReleaseTest` asserts
+  the repo satisfies `check_release.py`). Merging publishes nothing; only a `v*` tag deploys the
+  Pages site.
 - If `repository.diop/addon.xml`'s version changes, update the `repository.diop-X.Y.Z.zip` filename
   in `README.md`'s install steps in the same PR (see `README.md` → Releasing).
 - `.gitattributes` forces LF line endings for text files.
