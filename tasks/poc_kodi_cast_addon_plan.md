@@ -32,10 +32,7 @@ Two entry scripts in one `addon.xml`, both on Python 3:
 - `service.py` — service extension (`xbmc.service`, started at Kodi startup): owns the media HTTP
   server and the Cast session.
 
-The service is required because a plugin-source invocation exists only while it resolves a URL:
-holding it open for the whole playback would block Kodi's play resolution, and a detached
-process is not viable because Kodi's embedded Python has no standalone interpreter binary
-(`sys.executable` is Kodi itself). A single add-on may declare both extension points.
+A single add-on may declare both extension points.
 
 The plugin talks to the service over a loopback-only HTTP control server that the service starts
 on `127.0.0.1:0`; the port is written to
@@ -44,7 +41,7 @@ on clean shutdown. The plugin calls it with `urllib.request`:
 
 | Endpoint | Body | Response |
 |---|---|---|
-| `POST /cast` | `{"file": "<name inside library dir>"}` | returns once Cast `LOAD` is acknowledged or fails (`ok`, `error`); blocks up to 20 s |
+| `POST /cast` | `{"file": "<name inside library dir>"}` | returns once Cast `LOAD` is acknowledged or fails (`ok`, `error`); blocks up to 30 s (5 s connect + 10 s `RECEIVER_STATUS` + 15 s `MEDIA_STATUS`) |
 | `POST /stop` | — | `{"ok": true}` |
 | `GET /status` | — | `{"state": "...", "file": "..." \| null}` |
 
@@ -56,7 +53,8 @@ If `control.json` is missing or the connection is refused, the plugin notifies
 `mode=list` (default): read `library_dir`; if empty, notify "Set the library directory in Diop
 settings" and return an empty listing. Scan the directory non-recursively: regular files (no
 directories, no dotfiles) whose extension is in `.mp4 .m4v .webm .ts .mov` (case-insensitive),
-sorted by name. Add a first item "Stop casting" (`?mode=stop`), then one `isFolder=False` item
+sorted by name; files outside those extensions are hidden until remux exists, and the probe tool
+covers them. Add a first item "Stop casting" (`?mode=stop`), then one `isFolder=False` item
 per file (`?mode=play&file=<urlencoded name>`). Finish with `xbmcplugin.endOfDirectory`.
 
 `mode=play`: reject a `file` that contains a path separator or does not resolve to a regular file
@@ -105,10 +103,11 @@ Wire framing: 4-byte big-endian length, then the `CastMessage` protobuf. The fie
 | `payload_type` | 5 | varint | `0` (`STRING`) |
 | `payload_utf8` | 6 | length-delimited | JSON |
 
-`proto.py` has no dependency: `encode(source_id, destination_id, namespace, payload_utf8)` and
-`decode(frame)` (walks tags, handles wire types 0 and 2, returns a dict keyed by field number with
-`payload_utf8` decoded to `str`, skips unknown fields, raises `ProtoError` on truncation). Varint
-encoding/decoding is shared.
+`proto.py` has no dependency: `encode(source_id, destination_id, namespace, payload_utf8,
+envelope="full")` (`envelope="minimal"` omits `protocol_version` and `payload_type`, the variant
+the probe's `--envelope minimal` needs) and `decode(frame)` (walks tags, handles wire types 0 and
+2, returns a dict keyed by field number with `payload_utf8` decoded to `str`, skips unknown
+fields, raises `ProtoError` on truncation). Varint encoding/decoding is shared.
 
 Namespaces and JSON payloads:
 
@@ -128,11 +127,12 @@ Namespaces and JSON payloads:
   Answers and unsolicited updates are `MEDIA_STATUS {"status": [{"mediaSessionId", "playerState":
   "PLAYING|BUFFERING|PAUSED|IDLE", "idleReason": "...", "currentTime": ...}]}`.
 
-`cast.py` — `CastClient(host, port=8009)`: `connect()` opens a TCP connection (5 s timeout) and
-wraps it with an `ssl.SSLContext` (`verify_mode=CERT_NONE`, `check_hostname=False`; the device
-presents a self-signed certificate and trust is out of scope). `send(destination_id, namespace,
-payload_dict)` frames under a lock. A reader thread reassembles frames, decodes, and routes each
-message: `RECEIVER_STATUS`/`MEDIA_STATUS` payloads always go to the registered status callback;
+`cast.py` — `CastClient(host, port=8009, envelope="full")`: `connect()` opens a TCP connection
+(5 s timeout) and wraps it with an `ssl.SSLContext` (`verify_mode=CERT_NONE`,
+`check_hostname=False`; the device presents a self-signed certificate and trust is out of scope).
+`send(destination_id, namespace, payload_dict)` frames under a lock with that envelope variant. A
+reader thread reassembles frames, decodes, and routes each message:
+`RECEIVER_STATUS`/`MEDIA_STATUS` payloads always go to the registered status callback;
 payloads with a `requestId` also complete the matching pending request (dict `requestId -> slot`).
 A heartbeat thread pings and calls the disconnect callback on timeout. `close()` stops threads and
 closes the socket.
@@ -157,9 +157,12 @@ stopping → idle`, plus `failed`.
 
 Every `MEDIA_STATUS` is logged with the milliseconds elapsed since `LOAD` was sent, and the
 session records `t_load_sent`, `t_playing` (first status with `playerState: PLAYING`) and
-`t_progress` (first status with `currentTime > 0`); on reaching `PLAYING` it logs a single
-`diop: timing load->playing=<ms>ms currentTime>0=<ms>ms` line — the note the issue asks for, since
-the receiver has no first-frame message and `currentTime > 0` is the closest proxy.
+`t_progress` (first status with `currentTime > 0`). It logs the single
+`diop: timing load->playing=<ms>ms currentTime>0=<ms>ms` line once, when both `t_playing` and
+`t_progress` are known (whichever status records the later one); if the cast ends — `IDLE`,
+`stop()` or a disconnect teardown — before `currentTime > 0` is ever seen, it logs the line once at
+teardown with `none` for each value not observed. This is the note the issue asks for, since the
+receiver has no first-frame message and `currentTime > 0` is the closest proxy.
 
 `MEDIA_STATUS` handling: `PLAYING`/`BUFFERING`/`PAUSED` update state; `IDLE` (any reason) ends
 the cast — log `idleReason` (`FINISHED`, `CANCELLED`, `ERROR`, `INTERRUPTED`), send receiver `STOP`
@@ -183,8 +186,8 @@ kills the service.
 
 `lib/control.py` holds both sides: the `ThreadingHTTPServer` on `127.0.0.1:0` with the endpoints in
 the table above, and the client helpers `cast_file(path, name)`, `stop_cast()`, `status()` that
-read `control.json` and issue the request with `urllib.request` (timeouts: 25 s for `/cast`, 5 s
-for the rest).
+read `control.json` and issue the request with `urllib.request` (timeouts: 35 s for `/cast`, 10 s
+for `/stop`, 5 s for `/status`).
 
 ### Settings (`resources/settings.xml`)
 
@@ -197,9 +200,9 @@ The service re-reads settings on each `/cast`, so setting changes need no Kodi r
 
 ### Kodi helpers (`lib/kodi.py`)
 
-The only module importing `xbmc*` (settings, log, notification, addon-data path, `xbmc.sleep`), so
-every other `lib` module imports with plain Python 3 and the tests run outside Kodi with fakes
-injected.
+The only `lib` module importing `xbmc*` (settings, log, notification, addon-data path,
+`xbmc.sleep`), so every other `lib` module imports with plain Python 3 and the tests run outside
+Kodi with fakes injected. The entry-point scripts import `xbmcplugin`/`xbmcgui`/`xbmc` directly.
 
 ### Probe tool for the cheap experiments (`tools/cast_probe.py`)
 
@@ -223,7 +226,7 @@ plugin.video.diop/
     language/resource.language.en_gb/strings.po
     lib/
       const.py              # namespaces, app id, extension->mime, defaults
-      kodi.py               # xbmc wrapper (only xbmc import)
+      kodi.py               # xbmc wrapper (only lib module importing xbmc)
       library.py            # listing, name validation
       proto.py              # CastMessage encode/decode
       cast.py               # CastClient
@@ -255,7 +258,8 @@ docs/cast-notes.md
 4. Add `__pycache__/` and `*.pyc` to `.gitignore` (running the tests creates them).
 
 ### Phase 2 — protocol and media server (no xbmc imports)
-5. `resources/lib/proto.py`: varint helpers, `encode`, `decode`, `ProtoError`.
+5. `resources/lib/proto.py`: varint helpers, `encode` (the `full`/`minimal` envelope variant),
+   `decode`, `ProtoError`.
 6. `resources/lib/media_server.py`: `parse_range`, `MediaHandler`, `MediaServer` (start/stop,
    exposes `port` and `url_path`).
 7. `resources/lib/cast.py`: `CastClient` with connect/send/request/close, reader and heartbeat
@@ -269,9 +273,13 @@ docs/cast-notes.md
 12. `default.py`: `list`, `play`, `stop` modes.
 
 ### Phase 4 — probe tool, tests, docs
-13. `tools/cast_probe.py` with the options above.
-14. `tests/` using stdlib `unittest` (see Testing Strategy).
-15. `docs/cast-notes.md` with the protocol facts the implementation fixes (namespaces, envelope
+13. Make the `lib` modules importable outside Kodi: each `tests/test_*.py` and `tools/cast_probe.py`
+    inserts `<repo>/plugin.video.diop/resources/lib` (resolved from `__file__`) at the front of
+    `sys.path` before importing `proto`, `cast`, …; the `lib` modules import each other by flat
+    name; no `__init__.py` files anywhere (`plugin.video.diop` is not a valid package name).
+14. `tools/cast_probe.py` with the options above.
+15. `tests/` using stdlib `unittest` (see Testing Strategy).
+16. `docs/cast-notes.md` with the protocol facts the implementation fixes (namespaces, envelope
     fields, message shapes) and placeholder sections for the measurements and experiment answers
     to be filled during Manual Verification; update `README.md` Status with the add-on and how to
     install it (symlink `plugin.video.diop` into Kodi's add-ons directory, enable it, restart
@@ -336,7 +344,9 @@ Automated, run from the repo root with `python3 -m unittest discover -s tests -v
   `start` → `LOAD` → `PLAYING` → `IDLE(FINISHED)` closes the server and sends receiver `STOP`;
   `stop()` sends media `STOP` then receiver `STOP` and is idempotent; `start` while active stops
   the first session; `LOAD` error or timeout raises `CastError` and cleans up; heartbeat
-  disconnect cleans up and moves to `failed`; status reflects each state.
+  disconnect cleans up and moves to `failed`; status reflects each state; the `diop: timing` line
+  is logged once when the first `PLAYING` status carries `currentTime: 0` and a later status
+  reports `currentTime > 0`, and once with `none` when the cast ends before progress is ever seen.
 - `test_control.py`: control server over loopback — `POST /cast` reaches the manager and returns
   ok/error; `GET /status`; `POST /stop`; client helpers report a clear error when `control.json`
   is missing.
@@ -378,5 +388,3 @@ Not automated (needs the real Streamer and the LAN), see Manual Verification.
   then.
 - Exact latency values and what the receiver reports in `MEDIA_STATUS` — answered by Manual
   Verification 2 and 5; `currentTime > 0` is the chosen first-frame proxy.
-- Whether the listing should ever show non-castable files — assumed no for the PoC; only the
-  receiver's documented extensions are listed, with the probe tool for anything else.
