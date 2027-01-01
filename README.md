@@ -2,10 +2,6 @@
 
 Cast video from Kodi to a Google TV Streamer over the local network, with no server in the middle.
 
-Named for [Cheikh Anta Diop](https://en.wikipedia.org/wiki/Cheikh_Anta_Diop) — physicist, historian,
-philosopher — and, by the accident of a Greek root, for *dioptre*, the unit of a lens: seeing,
-through.
-
 ## Status
 
 Pre-alpha. A proof-of-concept add-on, `plugin.video.diop`, lists the video files of one directory
