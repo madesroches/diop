@@ -100,7 +100,10 @@ def probe_streams(path, ffmpeg=const.DEFAULT_FFMPEG, run=subprocess.run, timeout
     executable = ffprobe_executable(ffmpeg)
     argv = [executable, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path]
     try:
-        completed = run(argv, capture_output=True, text=True, timeout=timeout,
+        # ffprobe writes UTF-8 JSON (it echoes the file name and tag values) regardless of the
+        # locale, so decode it as UTF-8 and never raise on a stray byte.
+        completed = run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        timeout=timeout,
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except FileNotFoundError:
         error = FormatError("ffprobe was not found (looked for %s); install ffmpeg or set "

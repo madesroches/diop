@@ -379,6 +379,20 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(manager.status(), {"state": const.STATE_IDLE, "file": None})
         self.assertTrue(self.clients[1].closed)
 
+    def test_manager_forwards_the_ffmpeg_path_to_prepare(self):
+        seen = []
+
+        def prepare(path, ffmpeg=None, log=None, should_abort=None):
+            seen.append(ffmpeg)
+            return format.Prepared(path, const.content_type_for(os.path.basename(path)), None)
+
+        manager = SessionManager(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1",
+                                 log=self.log, client_factory=self.factory,
+                                 ffmpeg="/custom/ffmpeg", prepare=prepare)
+        self.addCleanup(manager.stop)
+        self.assertEqual(manager.cast("first video.mp4"), {"ok": True})
+        self.assertEqual(seen, ["/custom/ffmpeg"])
+
     def test_stop_while_the_previous_session_is_stopping_aborts_the_new_cast(self):
         self.write_file("second.mp4")
         manager = SessionManager(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1",

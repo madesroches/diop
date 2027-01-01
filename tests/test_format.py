@@ -287,9 +287,26 @@ class ProbeStreamsTest(unittest.TestCase):
         self.assertEqual(data, report)
         self.assertEqual(run.argv, ["/usr/bin/ffprobe", "-v", "error", "-print_format", "json",
                                     "-show_format", "-show_streams", "/library/film.mkv"])
-        self.assertEqual(run.kwargs, {"capture_output": True, "text": True, "timeout": 7.5,
+        self.assertEqual(run.kwargs, {"capture_output": True, "text": True,
+                                      "encoding": "utf-8", "errors": "replace",
+                                      "timeout": 7.5,
                                       "creationflags": getattr(subprocess, "CREATE_NO_WINDOW",
                                                                0)})
+
+    def test_ffprobe_output_is_decoded_as_utf8_and_never_raises(self):
+        report = {"format": {"filename": "/library/\u0414\u043e\u043a\u0443\u043c\u0435\u043d\u0442.mkv"},
+                  "streams": [video(0, "h264"), audio(1, "ac3")]}
+        run = FakeRun(FakeCompleted(stdout=json.dumps(report, ensure_ascii=False)))
+        data = format.probe_streams("/library/\u0414\u043e\u043a\u0443\u043c\u0435\u043d\u0442.mkv", run=run)
+        self.assertEqual(data, report)
+        self.assertEqual(run.kwargs["encoding"], "utf-8")
+        self.assertEqual(run.kwargs["errors"], "replace")
+        self.assertTrue(run.kwargs["text"])
+        plan = format.classify("/library/\u0414\u043e\u043a\u0443\u043c\u0435\u043d\u0442.mkv",
+                               probe=lambda path, ffmpeg=None: data)
+        self.assertEqual(plan.action, format.REMUX)
+        self.assertEqual(plan.video, (0, "h264"))
+        self.assertEqual(plan.audio, (1, "ac3"))
 
     def test_missing_ffprobe_is_marked_missing(self):
         run = FakeRun(error=FileNotFoundError(2, "No such file or directory"))
