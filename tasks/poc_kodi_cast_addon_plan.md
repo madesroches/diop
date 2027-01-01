@@ -32,8 +32,6 @@ Two entry scripts in one `addon.xml`, both on Python 3:
 - `service.py` — service extension (`xbmc.service`, started at Kodi startup): owns the media HTTP
   server and the Cast session.
 
-A single add-on may declare both extension points.
-
 The plugin talks to the service over a loopback-only HTTP control server that the service starts
 on `127.0.0.1:0`; the port is written to
 `special://profile/addon_data/plugin.video.diop/control.json` (`{"port": N}`) and removed
@@ -41,7 +39,7 @@ on clean shutdown. The plugin calls it with `urllib.request`:
 
 | Endpoint | Body | Response |
 |---|---|---|
-| `POST /cast` | `{"file": "<name inside library dir>"}` | returns once Cast `LOAD` is acknowledged or fails (`ok`, `error`); blocks up to 45 s (5 s stop of an active session + 5 s connect + 10 s `RECEIVER_STATUS` + 15 s `MEDIA_STATUS`) |
+| `POST /cast` | `{"file": "<name inside library dir>"}` | returns once Cast `LOAD` is acknowledged or fails (`ok`, `error`); blocks up to 35 s (5 s stop of an active session + 5 s connect + 10 s `RECEIVER_STATUS` + 15 s `MEDIA_STATUS`) |
 | `POST /stop` | — | `{"ok": true}` |
 | `GET /status` | — | `{"state": "...", "file": "..." \| null}` |
 
@@ -53,15 +51,13 @@ If `control.json` is missing or the connection is refused, the plugin notifies
 `mode=list` (default): read `library_dir`; if empty, notify "Set the library directory in Diop
 settings" and return an empty listing. Scan the directory non-recursively: regular files (no
 directories, no dotfiles) whose extension is in `.mp4 .m4v .webm .ts .mov` (case-insensitive),
-sorted by name; files outside those extensions are hidden until remux exists, and the probe tool
-covers them. Add a first item "Stop casting" (`?mode=stop`), then one `isFolder=False` item
+sorted by name. Add a first item "Stop casting" (`?mode=stop`), then one `isFolder=False` item
 per file (`?mode=play&file=<urlencoded name>`). Finish with `xbmcplugin.endOfDirectory`.
 
 `mode=play`: reject a `file` that contains a path separator or does not resolve to a regular file
 directly inside `library_dir`; `POST /cast`; notify "Casting <name> to <device_name>" (or the
 service's error); then call `xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())` so Kodi
-returns to the listing with no local playback (Kodi player state is out of scope; cancelling via
-`setResolvedUrl(False)` is the standard "nothing to play" idiom and shows no error dialog).
+returns to the listing with no local playback.
 
 `mode=stop`: `POST /stop`, notify the result, `setResolvedUrl(handle, False, ...)`.
 
@@ -81,7 +77,9 @@ token, new for every cast).
   served, and a URL from a previous cast is dead because the token changed.
 - `Content-Type` from extension: `.mp4`/`.m4v` → `video/mp4`, `.webm` → `video/webm`, `.ts` →
   `video/mp2t`, `.mov` → `video/quicktime`, otherwise `application/octet-stream`.
-- `Accept-Ranges: bytes`, `Content-Length: <size>`.
+- `Accept-Ranges: bytes`; `Content-Length` is the length of the body the response carries:
+  `<size>` on a full 200, `end - start + 1` on a 206, and `0` on a 416 — HEAD follows the same
+  rules (so a HEAD with a `Range` header advertises the range length).
 - `Range: bytes=start-end | start- | -suffix`, single range only, parsed by a pure function
   `parse_range(header, size)` returning `None` (serve full 200), `(start, end)` (206 with
   `Content-Range: bytes start-end/size`), or `UNSATISFIABLE` (416 with `Content-Range: bytes */size`).
@@ -130,7 +128,14 @@ Namespaces and JSON payloads:
 `cast.py` — `CastClient(host, port=8009, envelope="full")`: `connect()` opens a TCP connection
 (5 s timeout) and wraps it with an `ssl.SSLContext` (`verify_mode=CERT_NONE`,
 `check_hostname=False`; the device presents a self-signed certificate and trust is out of scope).
-`send(destination_id, namespace, payload_dict)` frames under a lock with that envelope variant. A
+`send(destination_id, namespace, payload_dict)` frames under a lock with that envelope variant.
+`request(destination_id, namespace, payload_dict, timeout)` inserts a fresh positive `requestId`
+into the payload (the `requestId` shown in the media payloads above is that one), registers a
+pending slot, sends it, waits up to `timeout` seconds for the payload carrying that `requestId`,
+and returns that payload as a dict; it raises `CastError` on timeout, closed socket or disconnect,
+and `CastError` is also what `connect()` raises on a connection or TLS failure. The session's
+`RECEIVER_STATUS` wait after `LAUNCH` (that payload carries no `requestId`) is satisfied by the
+status callback; its `MEDIA_STATUS` wait after `LOAD` is the payload returned by `request()`. A
 reader thread reassembles frames, decodes, and routes each message:
 `RECEIVER_STATUS`/`MEDIA_STATUS` payloads always go to the registered status callback;
 payloads with a `requestId` also complete the matching pending request (dict `requestId -> slot`).
@@ -164,8 +169,7 @@ session records `t_load_sent`, `t_playing` (first status with `playerState: PLAY
 `diop: timing load->playing=<ms>ms currentTime>0=<ms>ms` line once, when both `t_playing` and
 `t_progress` are known (whichever status records the later one); if the cast ends — `IDLE`,
 `stop()` or a disconnect teardown — before `currentTime > 0` is ever seen, it logs the line once at
-teardown with `none` for each value not observed. This is the note the issue asks for, since the
-receiver has no first-frame message and `currentTime > 0` is the closest proxy.
+teardown with `none` for each value not observed.
 
 `MEDIA_STATUS` handling: `PLAYING`/`BUFFERING`/`PAUSED` update state; `IDLE` (any reason) ends
 the cast — log `idleReason` (`FINISHED`, `CANCELLED`, `ERROR`, `INTERRUPTED`), send receiver `STOP`
@@ -173,7 +177,8 @@ with `sessionId` so the TV returns to idle, close the media server and the socke
 
 `stop()`: send media `STOP` with `mediaSessionId`, wait up to 5 s for `IDLE` best-effort, send
 receiver `STOP` with `sessionId`, close server and socket. Idempotent. A heartbeat timeout or
-socket error does the same teardown and logs the failure; the service stays alive.
+socket error does the same teardown, logs the failure and moves to `failed`; the service stays
+alive.
 
 Starting a cast while another is active first stops the active one. A fresh cast always opens a
 new connection, a new server, a new token; `LAUNCH` then `LOAD` replaces any previous media, so a
@@ -242,6 +247,7 @@ plugin.video.diop/
       control.py            # control server + client
 tests/
   test_proto.py
+  test_cast.py
   test_range_server.py
   test_library.py
   test_session.py
@@ -302,7 +308,7 @@ docs/cast-notes.md
 - `plugin.video.diop/resources/settings.xml`,
   `plugin.video.diop/resources/language/resource.language.en_gb/strings.po` (new)
 - `plugin.video.diop/resources/lib/{const,kodi,library,proto,cast,media_server,session,control}.py` (new)
-- `tests/test_{proto,range_server,library,session,control}.py` (new)
+- `tests/test_{proto,cast,range_server,library,session,control}.py` (new)
 - `tools/cast_probe.py` (new)
 - `docs/cast-notes.md` (new), `README.md`, `docs/design.md`, `.gitignore`
 
@@ -343,11 +349,16 @@ Automated, run from the repo root with `python3 -m unittest discover -s tests -v
 
 - `test_proto.py`: encode/decode round-trip; varint values around 127/128/16383; multi-byte
   payload; unknown fields skipped; truncated frame and bad wire type raise `ProtoError`.
+- `test_cast.py` (`CastClient` over a fake transport, e.g. a local socket pair): a frame split
+  across two reads and two frames in one read both decode and reach the callbacks; a `request()`
+  completes from the payload carrying its `requestId` and raises `CastError` on timeout; a missed
+  heartbeat (15 s without `PONG`, with the clock patched so the test does not wait) invokes the
+  disconnect callback.
 - `test_range_server.py` (real `ThreadingHTTPServer` on `127.0.0.1` over a temp file): full GET
   200 with `Content-Length` and `Accept-Ranges`; `bytes=0-1`, `bytes=N-`, suffix range → 206 with
-  correct `Content-Range` and body; range past EOF → 416 with `bytes */size`; malformed and
-  multi-range headers → full 200; wrong path / stale token → 404; POST → 405; HEAD returns headers
-  without body; `Content-Type` per extension.
+  correct `Content-Range`, `Content-Length` and body; range past EOF → 416 with `bytes */size` and
+  `Content-Length: 0`; malformed and multi-range headers → full 200; wrong path / stale token →
+  404; POST → 405; HEAD returns headers without body; `Content-Type` per extension.
 - `test_library.py`: extension filter and sort; directories and dotfiles skipped; names with
   spaces and non-ASCII; `resolve_file` rejects `..`, separators and absent files.
 - `test_session.py` with a fake cast client implementing the same `CastClient` surface:
