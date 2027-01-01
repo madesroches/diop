@@ -18,7 +18,7 @@ untouched where they can run.
 Reproduced on this box (Python 3.12.4, non-elevated checkout, `main` + branch
 `28-windows-only-test-failures`): `Ran 230 tests ... FAILED (failures=1, errors=4)`.
 
-- `tests/test_library.py:73-80` (`test_missing_empty_and_unreadable_dir`): the last block reads
+- `tests/test_library.py:74-80` (`test_missing_empty_and_unreadable_dir`): the last block reads
   `os.geteuid()` (absent on Windows → `AttributeError`) and then `os.chmod(locked, 0o000)` and
   expects `list_videos(locked) == []` / `usable_dir(locked) is False`. `chmod` on Windows only
   touches the read-only bit, so a directory stays listable; the POSIX semantics being asserted
@@ -32,7 +32,7 @@ Reproduced on this box (Python 3.12.4, non-elevated checkout, `main` + branch
   skipping it) are still worth running wherever a symlink can be made — Linux CI always can.
 - `tests/test_repo_build.py:34-36` (`write` helper): `path.write_text(text, encoding="utf-8")`
   translates `\n` to `\r\n` on Windows, so `test_zip_contents_sorted_and_filtered` builds a zip
-  whose `mod.py` holds `b"VALUE = 1\r\n"` and fails against `b"VALUE = 1\n"` at line 104. The
+  whose `mod.py` holds `b"VALUE = 1\r\n"` and fails against `b"VALUE = 1\n"` at line 105. The
   helper is shared by every fixture in that module.
 - `tests/fake_xbmc.py` is the existing precedent for a non-test helper module in `tests/`, imported
   after inserting the tests directory on `sys.path` (`tests/test_default.py:12-14`).
@@ -58,13 +58,12 @@ def symlink_or_skip(target, link):
     """
     try:
         os.symlink(target, link)
-    except (AttributeError, NotImplementedError, OSError) as exc:
+    except (NotImplementedError, OSError) as exc:
         raise unittest.SkipTest("cannot create a symlink here: %s" % (exc,))
 ```
 
 `unittest.SkipTest` raised from inside the test body is what marks the test skipped, so callers
-stay one line longer than today and nothing else changes. `AttributeError` keeps a build without
-`os.symlink` at all from erroring instead of skipping.
+stay one line longer than today and nothing else changes.
 
 ### `tests/test_library.py`
 
@@ -114,8 +113,13 @@ it writes `addons.xml` with `write_bytes` and hashes exactly those bytes
 3. `tests/test_default.py`: `import portability`; route its `os.symlink` call through the helper.
 4. `tests/test_repo_build.py`: add `newline="\n"` to the `write` helper.
 5. `tests/test_portability.py` (new file): cover the helper's own contract (see Testing Strategy).
-6. Run `python3 -m unittest discover -s tests` on this Windows box and confirm
-   `OK (skipped=4)` — 3 symlink skips + 1 unreadable-directory skip — with no failures or errors.
+6. Bump the add-on version: set `plugin.video.diop/addon.xml` `version` to `0.3.3` and add a
+   `v0.3.3` section at the top of `plugin.video.diop/changelog.txt` — "Version bump only: no
+   user-visible change."
+7. Run `python3 -m unittest discover -s tests` on this Windows box and confirm
+   `OK (skipped=5)` — 3 symlink fixtures + 1 `tests/test_portability.py` link-creation test + 1
+   unreadable-directory skip — with no failures or errors (`skipped=1`, the unreadable-directory
+   test alone, when the shell has symlink privilege).
 
 ## Files to Modify
 
@@ -124,21 +128,22 @@ it writes `addons.xml` with `write_bytes` and hashes exactly those bytes
 - `tests/test_library.py`
 - `tests/test_default.py`
 - `tests/test_repo_build.py`
+- `plugin.video.diop/addon.xml`
+- `plugin.video.diop/changelog.txt`
 
 ## Trade-offs
 
 - **Skip the symlink tests where the OS refuses, rather than make them work on Windows.** A
   junction-based fixture (`_winapi.CreateJunction`, no privilege needed) would let the two
   `library` escape tests run on the dev box, but it is a private API and a second fixture shape for
-  assertions that already run on every Linux CI build. Skipping keeps the security coverage where
+  assertions that already run on every Linux CI build; junctions are directory-only, and both
+  escape tests link a *file* (`library.resolve_file` rejects a non-file before its escape check),
+  so a junction cannot reproduce either case. Skipping keeps the security coverage where
   it is and reports the gap honestly as `skipped`.
 - **A shared `tests/portability.py` instead of a local try/except in each test.** The helper is
   used by three tests in two modules; a module-level function matches the existing
   `tests/fake_xbmc.py` precedent and keeps the skip message in one place. It is deliberately not
   named `test_*.py`, so `unittest discover` does not import it as a test module.
-- **Skip the unreadable-directory test with an explicit `skipTest`, not an `if hasattr(...)`
-  guard.** A guard would leave the POSIX assertion unreported as untested on Windows; the skip is
-  visible in the summary.
 - **`newline="\n"` on the existing `write` helper, not `write_bytes`.** The helper takes text and
   three other fixtures depend on it; `newline="\n"` is the smallest change that pins the bytes and
   keeps the helper's text API. `write_bytes(text.encode("utf-8"))` was the alternative and needs
@@ -171,12 +176,13 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
     `os.path.islink(link)` and that reading the link yields the target's bytes. Uses
     `tempfile.mkdtemp` + `addCleanup`.
 - `tests/test_library.py`: the existing symlink and portable-directory assertions keep passing
-  unchanged on Linux; on Windows the four affected tests now report as skipped instead of failing.
+  unchanged on Linux; on Windows the three affected tests now report as skipped instead of failing.
   `test_an_unreadable_directory_lists_nothing_and_is_not_usable` is the POSIX-only half and is what
   Linux CI exercises.
 - `tests/test_repo_build.py::test_zip_contents_sorted_and_filtered`: passes on Windows because the
   fixture's LF bytes now reach the zip; `test_rebuild_is_byte_identical` is unaffected.
-- The whole suite (230 + 2 new tests) passes on Linux CI with 0 failures and 0 errors; the two
+- The whole suite (233 tests: 230 today, +1 from splitting the unreadable-directory case, +2 in
+  `tests/test_portability.py`) passes on Linux CI with 0 failures and 0 errors; the two
   symlink-expectation tests still run there and are not skipped.
 
 ## Manual Verification
@@ -184,18 +190,18 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
 The failures are Windows-only, and CI (Linux) cannot reproduce them, so the gate is one run on the
 Windows 11 box that reported the issue:
 
-1. `python3 -m unittest discover -s tests` — expected: `OK (skipped=4)` (or `skipped=3` if the
-   shell has symlink privilege, in which case the three symlink tests ran and passed), no failures,
-   no errors. This is the only place the privilege-refusal path is exercised end to end.
+1. `python3 -m unittest discover -s tests` — expected: `OK (skipped=5)` (the 3 symlink fixtures,
+   the `tests/test_portability.py` link-creation test and the unreadable-directory test), or
+   `skipped=1` if the shell has symlink privilege, in which case the symlink tests ran and passed;
+   no failures, no errors. This is the only place the privilege-refusal path is exercised end to
+   end.
 2. `python3 -m unittest discover -s tests -v 2>&1 | findstr /C:"skipped"` — expected: each skipped
    test named with its reason (`cannot create a symlink here: ...`, `chmod cannot make a directory
    unreadable on this platform`), so a skip can never be mistaken for a run.
-3. `python3 tools/build_repo.py --out dist` — expected: exit 0, no change in behaviour; confirms the
-   fixture change did not touch the build path.
 
 ## Open Questions
 
-1. Should the symlink-dependent escape tests instead be rewritten with a Windows-capable fixture
-   (directory junction) so the security assertions also run on the dev box?
-2. Should `.github/workflows/ci.yml` gain a `windows-latest` job so these failures cannot regress
-   silently on the platform the dev box uses?
+1. Should `.github/workflows/ci.yml` gain a `windows-latest` job so these failures cannot regress
+   silently on the platform the dev box uses? (`ci.yml` is a single `ubuntu-latest` job and
+   `AGENTS.md` describes CI only as "tests + `build_repo.py`", so whether to add a second required
+   platform per PR — and the `AGENTS.md` Commands update that follows — is a maintainer choice.)
