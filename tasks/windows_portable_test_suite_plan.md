@@ -106,7 +106,11 @@ it writes `addons.xml` with `write_bytes` and hashes exactly those bytes
 
 ## Implementation Steps
 
-1. Create `tests/portability.py` with `symlink_or_skip` as above.
+1. Create `tests/portability.py` with `symlink_or_skip` as above, and update `AGENTS.md`: name
+   `portability.symlink_or_skip()` in the **Tests** bullet's shared-fakes clause (with
+   `test_library.py`, `test_default.py` and `test_portability.py` as its users) and add the
+   `tests/` directory to that bullet's `sys.path` sentence for a module importing `fake_xbmc` or
+   `portability`.
 2. `tests/test_library.py`: add the tests dir to `sys.path` + `import portability`; split the
    unreadable-directory case into its own skipping test; route the two `os.symlink` calls through
    the helper.
@@ -130,6 +134,7 @@ it writes `addons.xml` with `write_bytes` and hashes exactly those bytes
 - `tests/test_repo_build.py`
 - `plugin.video.diop/addon.xml`
 - `plugin.video.diop/changelog.txt`
+- `AGENTS.md`
 
 ## Trade-offs
 
@@ -146,8 +151,7 @@ it writes `addons.xml` with `write_bytes` and hashes exactly those bytes
   named `test_*.py`, so `unittest discover` does not import it as a test module.
 - **`newline="\n"` on the existing `write` helper, not `write_bytes`.** The helper takes text and
   three other fixtures depend on it; `newline="\n"` is the smallest change that pins the bytes and
-  keeps the helper's text API. `write_bytes(text.encode("utf-8"))` was the alternative and needs
-  no version floor.
+  keeps the helper's text API.
 - **`tests/test_check_release.py`'s identical `write` helper is left alone.** It never compares
   file bytes — `check_release.py` reads versions and changelog lines — and it passes on Windows
   today.
@@ -158,9 +162,13 @@ it writes `addons.xml` with `write_bytes` and hashes exactly those bytes
 ## Documentation
 
 No user-facing documentation changes: `README.md`, `docs/design.md` and `docs/cast-notes.md`
-describe behaviour that does not change. `AGENTS.md`'s test conventions are unaffected — the
-helper is a plain module in `tests/`, not a fake, and follow-up work is only needed if a Windows CI
-job is added (which would belong in `AGENTS.md`'s Commands section).
+describe behaviour that does not change. `AGENTS.md` does change, because its **Tests** bullet
+already documents exactly what this plan adds: its shared-fakes clause names
+`portability.symlink_or_skip()` next to `fake_xbmc.install()` (with the modules that use each), and
+its `sys.path` sentence gains "…`plugin.video.diop/resources/lib` (and `tools/` for the tools tests,
+and `tests/` for a module importing `fake_xbmc` or `portability`) on `sys.path` before importing."
+Adding a Windows CI job later would bring a separate `AGENTS.md` Commands note (see Open
+Questions).
 
 ## Testing Strategy
 
@@ -182,8 +190,9 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
 - `tests/test_repo_build.py::test_zip_contents_sorted_and_filtered`: passes on Windows because the
   fixture's LF bytes now reach the zip; `test_rebuild_is_byte_identical` is unaffected.
 - The whole suite (233 tests: 230 today, +1 from splitting the unreadable-directory case, +2 in
-  `tests/test_portability.py`) passes on Linux CI with 0 failures and 0 errors; the two
-  symlink-expectation tests still run there and are not skipped.
+  `tests/test_portability.py`) passes on Linux CI with 0 failures and 0 errors; all three
+  symlink-using tests (two in `tests/test_library.py`, one in `tests/test_default.py`) still run
+  there and are not skipped.
 
 ## Manual Verification
 
