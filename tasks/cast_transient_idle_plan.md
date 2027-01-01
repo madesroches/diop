@@ -109,18 +109,12 @@ which is what `docs/cast-notes.md`'s measurement sections are waiting for.
 
 ## Trade-offs
 
-- **Resolve from `extendedStatus` rather than ignore the whole status entry**: the same entry says
-  the receiver is `LOADING` (or later `BUFFERING`/`PLAYING`), so acting on that state keeps the
-  state machine honest (`loading` → `buffering` → `playing`) instead of freezing a stale state
-  until the next unrelated status arrives.
-- **`idleReason` wins when present**: an explicit end reason is the receiver's settled verdict and
-  keeping today's teardown for it shrinks the set of payloads whose handling changes.
-- **One helper in `const.py` instead of a private method in `session.py`**: the probe must apply
-  the same rule or its measurements (`timing`, `idle`) stay wrong on the Streamer; `const.py`
-  already hosts the shared `content_type_for` helper.
-- **No load deadline**: a receiver that reports `IDLE` + `extendedStatus LOADING` forever leaves
-  the session in `loading` until the user stops it. A timeout would need a duration that no
-  measurement supports yet; the reported bug is the opposite (tearing down too early).
+- **Resolve from `extendedStatus` rather than ignore the whole status entry**: ignoring it would
+  freeze a stale state until the next unrelated status arrives.
+- **`idleReason` wins when present**: keeps the set of payloads whose handling changes small.
+- **One helper in `const.py` instead of a private method in `session.py`**: a session-private rule
+  would leave the probe's `timing` and `idle` measurements wrong on the Streamer.
+- **No load deadline**: a timeout would need a duration that no measurement supports yet.
 
 ## Documentation
 
