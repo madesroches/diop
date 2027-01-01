@@ -163,3 +163,5 @@ Automated, run from the repo root with `python3 -m unittest discover -s tests -v
 None.
 
 ## Decisions
+
+Implementation: a `LAUNCH` whose reply never arrives now fails with `request()`'s own timeout message (`timed out after 10.0s waiting for the LAUNCH reply`); `timed out waiting for the receiver to launch CC1AD845` is kept for a reply that arrives without a following `RECEIVER_STATUS`.

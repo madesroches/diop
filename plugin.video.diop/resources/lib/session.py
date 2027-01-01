@@ -99,9 +99,19 @@ class CastSession:
         client.send(const.RECEIVER_ID, const.NS_CONNECTION, dict(const.CONNECT_PAYLOAD))
 
         self._set_state(const.STATE_LAUNCHING)
-        client.send(const.RECEIVER_ID, const.NS_RECEIVER,
-                    {"type": "LAUNCH", "appId": const.DEFAULT_MEDIA_RECEIVER})
-        outcome = self._wait(self._receiver_status_event, const.RECEIVER_STATUS_TIMEOUT)
+        # One deadline for both waits: the reply may be a LAUNCH_STATUS that leaves the
+        # receiver status event unset until the RECEIVER_STATUS arrives.
+        launch_deadline = time.monotonic() + const.RECEIVER_STATUS_TIMEOUT
+        reply = client.request(const.RECEIVER_ID, const.NS_RECEIVER,
+                               {"type": "LAUNCH", "appId": const.DEFAULT_MEDIA_RECEIVER},
+                               const.RECEIVER_STATUS_TIMEOUT)
+        if reply.get("type") == "LAUNCH_ERROR":
+            raise CastError("LAUNCH failed: %s" % (reply.get("reason") or "unknown error"))
+        if self._receiver_status_event.is_set():
+            outcome = "ok"
+        else:
+            outcome = self._wait(self._receiver_status_event,
+                                 max(0.0, launch_deadline - time.monotonic()))
         if outcome == "abort":
             raise CastError("cast aborted")
         if outcome == "lost":
@@ -283,7 +293,7 @@ class CastSession:
                 self._receiver_status_event.set()
                 return
         self._log("diop: RECEIVER_STATUS without %s: %s"
-                  % (const.DEFAULT_MEDIA_RECEIVER, json.dumps(payload)), "debug")
+                  % (const.DEFAULT_MEDIA_RECEIVER, json.dumps(payload)), "info")
 
     def _handle_media_status(self, payload):
         elapsed = ""

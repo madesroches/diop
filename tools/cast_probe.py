@@ -118,9 +118,16 @@ class Probe:
         log("connected to %s:%d (envelope=%s, connect-payload=%s)"
             % (self.host, const.DEFAULT_CAST_PORT, self.envelope, "bare" if "senderInfo" not in self.connect_payload else "full"))
         self.client.send(const.RECEIVER_ID, const.NS_CONNECTION, self.connect_payload)
-        self.client.send(const.RECEIVER_ID, const.NS_RECEIVER,
-                         {"type": "LAUNCH", "appId": const.DEFAULT_MEDIA_RECEIVER})
-        if not self.receiver_status.wait(const.RECEIVER_STATUS_TIMEOUT):
+        launch_deadline = time.monotonic() + const.RECEIVER_STATUS_TIMEOUT
+        reply = self.client.request(const.RECEIVER_ID, const.NS_RECEIVER,
+                                    {"type": "LAUNCH", "appId": const.DEFAULT_MEDIA_RECEIVER},
+                                    const.RECEIVER_STATUS_TIMEOUT)
+        if reply.get("type") == "LAUNCH_ERROR":
+            raise CastError("LAUNCH failed: %s" % (reply.get("reason") or "unknown error"))
+        remaining = max(0.0, launch_deadline - time.monotonic())
+        if not self.receiver_status.is_set() and remaining > 0:
+            self.receiver_status.wait(remaining)
+        if not self.receiver_status.is_set():
             raise CastError("no RECEIVER_STATUS for %s within %.0fs"
                             % (const.DEFAULT_MEDIA_RECEIVER, const.RECEIVER_STATUS_TIMEOUT))
         self.client.send(self.transport_id, const.NS_CONNECTION, self.connect_payload)
