@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<settings>
+    <category label="Diop">
+        <setting id="library_dir" type="folder" label="Library directory" default="" />
+        <setting id="device_host" type="text" label="Device host" default="192.168.2.157" />
+        <setting id="device_name" type="text" label="Device name" default="Salle de séjour" />
+        <setting id="bind_host" type="text" label="Bind host (empty = detect the LAN address toward the device)" default="" />
+    </category>
+</settings>

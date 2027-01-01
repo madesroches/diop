@@ -1,0 +1,428 @@
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "plugin.video.diop", "resources", "lib"))
+
+import const
+from cast import CastError
+from session import CastSession, SessionManager
+
+CONTENT_ID_PORT = re.compile(r"http://127\.0\.0\.1:(\d+)/")
+
+
+def wait_for(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+class FakeCastClient:
+    """Stands in for CastClient: records sends/requests and replays scripted replies."""
+
+    def __init__(self, host, port=const.DEFAULT_CAST_PORT, envelope="full", on_status=None,
+                 on_disconnect=None, log=None):
+        self.host = host
+        self.port = port
+        self.on_status = on_status
+        self.on_disconnect = on_disconnect
+        self.on_log = log
+        self.sent = []
+        self.requests = []
+        self.closed = False
+        self.connected = False
+        self.connect_error = None
+        self.app = {"appId": const.DEFAULT_MEDIA_RECEIVER, "sessionId": "session-1",
+                    "transportId": "transport-1"}
+        self.report_app_on_launch = True
+        self.replies = {}
+        self.default_load_reply = {"type": "MEDIA_STATUS",
+                                   "status": [{"mediaSessionId": 99, "playerState": "BUFFERING"}]}
+        self.default_media_stop_reply = {"type": "MEDIA_STATUS",
+                                         "status": [{"mediaSessionId": 99, "playerState": "IDLE",
+                                                     "idleReason": "CANCELLED"}]}
+        self.default_receiver_stop_reply = {"type": "RECEIVER_STATUS", "status": {"applications": []}}
+
+    def connect(self, sock=None):
+        if self.connect_error is not None:
+            raise self.connect_error
+        self.connected = True
+
+    def send(self, destination_id, namespace, payload):
+        if self.closed:
+            raise CastError("connection is closed")
+        self.sent.append((destination_id, namespace, dict(payload)))
+        if namespace == const.NS_RECEIVER and payload.get("type") == "LAUNCH":
+            if self.report_app_on_launch and self.app is not None:
+                self.emit({"type": "RECEIVER_STATUS", "status": {"applications": [self.app]}})
+
+    def request(self, destination_id, namespace, payload, timeout):
+        if self.closed:
+            raise CastError("connection is closed")
+        self.requests.append((destination_id, namespace, dict(payload)))
+        key = (namespace, payload.get("type"))
+        reply = self.replies.get(key, self._default_reply(key))
+        if reply == "silent":
+            raise CastError("timed out after %ss waiting for the %s reply" % (timeout, payload.get("type")))
+        if isinstance(reply, Exception):
+            raise reply
+        if reply is not None and reply.get("type") == "MEDIA_STATUS":
+            self.emit(reply)
+        return reply
+
+    def _default_reply(self, key):
+        if key == (const.NS_MEDIA, "LOAD"):
+            return self.default_load_reply
+        if key == (const.NS_MEDIA, "STOP"):
+            return self.default_media_stop_reply
+        if key == (const.NS_RECEIVER, "STOP"):
+            return self.default_receiver_stop_reply
+        return None
+
+    def emit(self, payload):
+        if self.on_status is not None:
+            self.on_status(payload)
+
+    def disconnect(self, reason="heartbeat timeout"):
+        if self.on_disconnect is not None:
+            self.on_disconnect(reason)
+
+    def close(self):
+        self.closed = True
+
+    def payloads(self, namespace=None, kind=None):
+        items = []
+        for _, ns, payload in self.sent + self.requests:
+            if namespace is not None and ns != namespace:
+                continue
+            if kind is not None and payload.get("type") != kind:
+                continue
+            items.append(payload)
+        return items
+
+
+class SessionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="diop-session-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+        self.write_file("first video.mp4")
+        self.logs = []
+        self.clients = []
+        self.configure = None
+
+    def write_file(self, name, content=b"0" * 4096):
+        path = os.path.join(self.tmpdir, name)
+        with open(path, "wb") as handle:
+            handle.write(content)
+        return path
+
+    def log(self, message, level="info"):
+        self.logs.append(message)
+
+    def factory(self, *args, **kwargs):
+        client = FakeCastClient(*args, **kwargs)
+        if self.configure is not None:
+            self.configure(client)
+        self.clients.append(client)
+        return client
+
+    def make_session(self):
+        session = CastSession(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1",
+                              log=self.log, client_factory=self.factory)
+        self.addCleanup(session.stop)
+        return session
+
+    def state_log(self):
+        return [line.rsplit("-> ", 1)[1] for line in self.logs if line.startswith("diop: state ")]
+
+    def timing_lines(self):
+        return [line for line in self.logs if line.startswith("diop: timing")]
+
+    def assert_port_closed(self, port):
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port), 0.5).close()
+
+    def port_from_logs(self):
+        for line in self.logs:
+            match = CONTENT_ID_PORT.search(line)
+            if match:
+                return int(match.group(1))
+        self.fail("no media server URL was logged")
+
+    def port_from_content_id(self, payload):
+        match = CONTENT_ID_PORT.search(payload["media"]["contentId"])
+        self.assertIsNotNone(match)
+        return int(match.group(1))
+
+    def test_start_to_idle_closes_server_and_sends_receiver_stop(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        port = self.port_from_logs()
+        self.assertEqual(session.status(), {"state": const.STATE_BUFFERING, "file": "first video.mp4"})
+
+        load = client.payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]
+        self.assertEqual(load["media"]["contentId"][:len("http://127.0.0.1:%d/" % port)],
+                         "http://127.0.0.1:%d/" % port)
+        self.assertEqual(load["media"]["contentType"], "video/mp4")
+        self.assertEqual(load["media"]["streamType"], "BUFFERED")
+        self.assertEqual(load["media"]["metadata"], {"metadataType": 0, "title": "first video.mp4"})
+        self.assertTrue(load["autoplay"])
+        self.assertEqual(load["currentTime"], 0)
+
+        client.emit({"type": "MEDIA_STATUS",
+                     "status": [{"mediaSessionId": 99, "playerState": "PLAYING", "currentTime": 0}]})
+        self.assertEqual(session.status()["state"], const.STATE_PLAYING)
+
+        client.emit({"type": "MEDIA_STATUS",
+                     "status": [{"mediaSessionId": 99, "playerState": "IDLE", "idleReason": "FINISHED"}]})
+        self.assertTrue(wait_for(lambda: session.status()["state"] == const.STATE_IDLE))
+        stops = client.payloads(namespace=const.NS_RECEIVER, kind="STOP")
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(stops[0]["sessionId"], "session-1")
+        self.assertTrue(client.closed)
+        self.assertEqual(len(self.timing_lines()), 1)
+        self.assertRegex(self.timing_lines()[0], r"load->playing=\d+ms currentTime>0=none$")
+        self.assertTrue(any("idleReason=FINISHED" in line or "idle reason=FINISHED" in line
+                            for line in self.logs))
+
+    def test_load_carries_the_token_url(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        load = client.payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]
+        match = re.match(r"^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/first%20video\.mp4$",
+                         load["media"]["contentId"])
+        self.assertIsNotNone(match, load["media"]["contentId"])
+        self.assertEqual(int(match.group(1)), self.port_from_content_id(load))
+
+    def test_stop_sends_media_stop_then_receiver_stop_and_is_idempotent(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        port = self.port_from_logs()
+        session.stop()
+        self.assertEqual(session.status()["state"], const.STATE_IDLE)
+        order = [(namespace, payload.get("type")) for _, namespace, payload in client.requests]
+        self.assertIn((const.NS_MEDIA, "STOP"), order)
+        self.assertIn((const.NS_RECEIVER, "STOP"), order)
+        self.assertLess(order.index((const.NS_MEDIA, "STOP")), order.index((const.NS_RECEIVER, "STOP")))
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="STOP")[0]["mediaSessionId"], 99)
+        self.assertEqual(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")[0]["sessionId"], "session-1")
+        self.assertTrue(client.closed)
+        self.assert_port_closed(port)
+
+        requests_before = len(client.requests)
+        session.stop()
+        self.assertEqual(len(client.requests), requests_before)
+        self.assertEqual(session.status()["state"], const.STATE_IDLE)
+        self.assertEqual(len(self.timing_lines()), 1)
+
+    def test_start_while_active_stops_the_first_session(self):
+        self.write_file("second.mp4")
+        manager = SessionManager(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1",
+                                 log=self.log, client_factory=self.factory)
+        self.addCleanup(manager.stop)
+        self.assertEqual(manager.cast("first video.mp4"), {"ok": True})
+        first_client = self.clients[0]
+        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING, "file": "first video.mp4"})
+        self.assertEqual(manager.cast("second.mp4"), {"ok": True})
+        self.assertTrue(first_client.closed)
+        self.assertEqual(len(first_client.payloads(namespace=const.NS_RECEIVER, kind="STOP")), 1)
+        self.assertEqual(len(self.clients), 2)
+        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING, "file": "second.mp4"})
+        self.assertEqual(manager.stop(), {"ok": True})
+        self.assertEqual(manager.status(), {"state": const.STATE_IDLE, "file": None})
+        self.assertTrue(self.clients[1].closed)
+
+    def test_stop_while_the_previous_session_is_stopping_aborts_the_new_cast(self):
+        self.write_file("second.mp4")
+        manager = SessionManager(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1",
+                                 log=self.log, client_factory=self.factory)
+        self.addCleanup(manager.stop)
+        self.assertEqual(manager.cast("first video.mp4"), {"ok": True})
+        first_client = self.clients[0]
+        entered = threading.Event()
+        gate = threading.Event()
+        original_request = first_client.request
+
+        def slow_request(destination_id, namespace, payload, timeout):
+            if namespace == const.NS_MEDIA and payload.get("type") == "STOP":
+                entered.set()
+                gate.wait(5.0)
+            return original_request(destination_id, namespace, payload, timeout)
+
+        first_client.request = slow_request
+        results = []
+
+        def run():
+            results.append(manager.cast("second.mp4"))
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.assertTrue(entered.wait(3.0))
+        self.assertEqual(manager.stop(), {"ok": True})
+        gate.set()
+        thread.join(5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0]["ok"])
+        self.assertIn("aborted", results[0]["error"])
+        self.assertEqual(len(self.clients), 1)
+        self.assertEqual(manager.status(), {"state": const.STATE_IDLE, "file": None})
+
+    def test_load_error_raises_and_cleans_up(self):
+        self.configure = lambda client: client.replies.__setitem__(
+            (const.NS_MEDIA, "LOAD"), CastError("LOAD failed: INVALID_PARAMS"))
+        session = self.make_session()
+        with self.assertRaises(CastError):
+            session.start("first video.mp4")
+        self.assertEqual(session.status()["state"], const.STATE_FAILED)
+        client = self.clients[0]
+        self.assertTrue(client.closed)
+        self.assertEqual(len(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")), 1)
+        port = self.port_from_content_id(client.payloads(namespace=const.NS_MEDIA, kind="LOAD")[0])
+        self.assert_port_closed(port)
+        self.assertEqual(self.timing_lines(), ["diop: timing load->playing=none currentTime>0=none"])
+
+    def test_load_timeout_raises_and_cleans_up(self):
+        self.configure = lambda client: client.replies.__setitem__((const.NS_MEDIA, "LOAD"), "silent")
+        session = self.make_session()
+        with self.assertRaises(CastError):
+            session.start("first video.mp4")
+        self.assertEqual(session.status()["state"], const.STATE_FAILED)
+        client = self.clients[0]
+        self.assertTrue(client.closed)
+        self.assertEqual(len(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")), 1)
+        port = self.port_from_content_id(client.payloads(namespace=const.NS_MEDIA, kind="LOAD")[0])
+        self.assert_port_closed(port)
+        self.assertEqual(len(self.timing_lines()), 1)
+
+    def test_connect_failure_raises_and_leaves_failed(self):
+        self.configure = lambda client: setattr(client, "connect_error", CastError("could not connect"))
+        session = self.make_session()
+        with self.assertRaises(CastError):
+            session.start("first video.mp4")
+        self.assertEqual(session.status()["state"], const.STATE_FAILED)
+        self.assertTrue(self.clients[0].closed)
+        self.assert_port_closed(self.port_from_logs())
+        self.assertEqual(self.clients[0].payloads(namespace=const.NS_RECEIVER, kind="STOP"), [])
+
+    def test_heartbeat_disconnect_cleans_up_and_moves_to_failed(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        port = self.port_from_logs()
+        client.disconnect("heartbeat timeout")
+        self.assertTrue(wait_for(lambda: session.status()["state"] == const.STATE_FAILED))
+        self.assertTrue(client.closed)
+        self.assert_port_closed(port)
+        self.assertEqual(client.payloads(namespace=const.NS_RECEIVER, kind="STOP"), [])
+        self.assertEqual(len(self.timing_lines()), 1)
+
+    def test_status_reflects_each_state(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        self.assertEqual(self.state_log(), [const.STATE_CONNECTING, const.STATE_LAUNCHING,
+                                           const.STATE_LOADING, const.STATE_BUFFERING])
+        client.emit({"type": "MEDIA_STATUS", "status": [{"mediaSessionId": 99, "playerState": "PLAYING"}]})
+        self.assertEqual(session.status()["state"], const.STATE_PLAYING)
+        client.emit({"type": "MEDIA_STATUS", "status": [{"mediaSessionId": 99, "playerState": "PAUSED"}]})
+        self.assertEqual(session.status()["state"], const.STATE_PAUSED)
+        session.stop()
+        self.assertEqual(self.state_log()[-2:], [const.STATE_STOPPING, const.STATE_IDLE])
+        self.assertEqual(session.status()["state"], const.STATE_IDLE)
+
+    def test_stop_during_start_aborts_and_leaves_idle(self):
+        self.configure = lambda client: setattr(client, "report_app_on_launch", False)
+        session = self.make_session()
+        errors = []
+
+        def run():
+            try:
+                session.start("first video.mp4")
+            except Exception as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.assertTrue(wait_for(lambda: self.clients and any(
+            payload.get("type") == "LAUNCH" for _, _, payload in self.clients[0].sent)))
+        port = self.port_from_logs()
+        started = time.monotonic()
+        session.stop()
+        thread.join(3.0)
+        self.assertFalse(thread.is_alive())
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], CastError)
+        self.assertEqual(session.status()["state"], const.STATE_IDLE)
+        self.assertTrue(self.clients[0].closed)
+        self.assert_port_closed(port)
+
+    def test_timing_logged_once_when_progress_is_seen_later(self):
+        self.configure = lambda client: client.replies.__setitem__(
+            (const.NS_MEDIA, "LOAD"),
+            {"type": "MEDIA_STATUS",
+             "status": [{"mediaSessionId": 99, "playerState": "PLAYING", "currentTime": 0}]})
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        self.assertEqual(self.timing_lines(), [])
+        client.emit({"type": "MEDIA_STATUS",
+                     "status": [{"mediaSessionId": 99, "playerState": "PLAYING", "currentTime": 1.5}]})
+        self.assertEqual(len(self.timing_lines()), 1)
+        self.assertRegex(self.timing_lines()[0], r"^diop: timing load->playing=\d+ms currentTime>0=\d+ms$")
+        client.emit({"type": "MEDIA_STATUS",
+                     "status": [{"mediaSessionId": 99, "playerState": "PLAYING", "currentTime": 2.5}]})
+        self.assertEqual(len(self.timing_lines()), 1)
+        session.stop()
+        self.assertEqual(len(self.timing_lines()), 1)
+
+    def test_timing_logged_once_with_none_when_the_cast_ends_before_progress(self):
+        self.configure = lambda client: client.replies.__setitem__(
+            (const.NS_MEDIA, "LOAD"),
+            {"type": "MEDIA_STATUS",
+             "status": [{"mediaSessionId": 99, "playerState": "PLAYING", "currentTime": 0}]})
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        self.assertEqual(self.timing_lines(), [])
+        client.emit({"type": "MEDIA_STATUS",
+                     "status": [{"mediaSessionId": 99, "playerState": "IDLE", "idleReason": "INTERRUPTED"}]})
+        self.assertTrue(wait_for(lambda: session.status()["state"] == const.STATE_IDLE))
+        self.assertEqual(len(self.timing_lines()), 1)
+        self.assertRegex(self.timing_lines()[0], r"^diop: timing load->playing=\d+ms currentTime>0=none$")
+
+    def test_invalid_file_names_are_rejected_before_any_connection(self):
+        session = self.make_session()
+        for name in ("../first video.mp4", "absent.mp4", "sub/../first video.mp4", "", "folder",
+                     ".hidden.mp4"):
+            with self.subTest(name=name):
+                with self.assertRaises(CastError):
+                    session.start(name)
+        self.assertEqual(session.status(), {"state": const.STATE_FAILED, "file": None})
+        self.assertEqual(self.clients, [])
+        self.assertEqual(self.logs.count("diop: state idle -> failed"), 1)
+
+    def test_stop_without_a_cast_is_a_no_op(self):
+        session = self.make_session()
+        session.stop()
+        self.assertEqual(session.status()["state"], const.STATE_IDLE)
+        self.assertEqual(self.clients, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
