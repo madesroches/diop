@@ -7,8 +7,9 @@ Cast video from Kodi to a Google TV Streamer over the local network, with no ser
 Pre-alpha. A proof-of-concept add-on, `plugin.video.diop`, lists the video files of one directory
 and casts the chosen file to the Google TV Streamer's built-in Default Media Receiver over the
 home LAN. MP4/WebM/MP2T files are cast as-is, MKV files are remuxed to MP4 with ffmpeg on the
-library machine, and files the receiver cannot play (DTS-only audio, PGS-only subtitles, other
-video codecs) are refused with a message naming the codec. No discovery, no player state yet.
+library machine, and files the receiver cannot play (DTS-only audio, an MKV whose subtitles are
+only PGS/VobSub/ASS, other video codecs) are refused with a message naming the codec. No
+discovery, no player state yet.
 The design lives in [docs/design.md](docs/design.md); the Cast protocol facts and the open
 experiments are in [docs/cast-notes.md](docs/cast-notes.md).
 
@@ -63,9 +64,9 @@ install from the repository.
 MP4, M4V, WebM, TS and MOV files are cast as-is; an MKV is stream-copied into a `faststart` MP4
 (no re-encode, subtitles dropped) before the TV is told to play it, so the play action blocks
 for the length of the copy and shows the "Casting …" notification only afterwards. A file the
-TV cannot play — MPEG-2/VC-1 video, DTS-only or TrueHD audio, PGS/VobSub/ASS-only subtitles — is
-refused with a notification naming the file and the codec; audio and subtitles are never
-transcoded.
+TV cannot play — MPEG-2/VC-1 video, DTS-only or TrueHD audio, an MKV whose subtitles are only
+PGS/VobSub/ASS — is refused with a notification naming the file and the codec; audio and
+subtitles are never transcoded.
 
 `python3 tools/cast_probe.py <host> <file>` casts one file without Kodi, for debugging the receiver
 (`--content-type`, `--connect-payload full|bare`, `--envelope full|minimal`).

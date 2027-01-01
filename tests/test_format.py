@@ -10,10 +10,17 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 "plugin.video.diop", "resources", "lib"))
 
+import const
 import format
 from format import FormatError, Plan, Prepared
 
 LIBRARY = "/fake-library"
+
+
+def accepted_extensions():
+    """const.LIBRARY_EXTENSIONS as the unsupported-file-type refusal lists it."""
+    names = sorted(const.LIBRARY_EXTENSIONS)
+    return "%s and %s" % (", ".join(names[:-1]), names[-1])
 
 
 def video(index, codec_name, attached_pic=None):
@@ -191,8 +198,7 @@ class ClassifyTest(unittest.TestCase):
              "cannot cast film.mp4: audio codec TrueHD is not supported by the TV and diop does "
              "not transcode (AAC, AC-3, E-AC-3, MP3, Opus, Vorbis and FLAC are)"),
             ("film.avi", h264_aac, format.REFUSE, None, None, None,
-             "cannot cast film.avi: unsupported file type (only .mp4 .m4v .mov .webm .ts and "
-             ".mkv are)"),
+             "cannot cast film.avi: unsupported file type (only %s are)" % accepted_extensions()),
         )
         for name, streams, action, content_type, video_track, audio_track, reason in cases:
             with self.subTest(name=name, streams=[s["codec_name"] for s in streams]):
@@ -336,11 +342,24 @@ class ProbeStreamsTest(unittest.TestCase):
             format.probe_streams("/library/film.mkv", run=run)
         self.assertEqual(str(context.exception), "film.mkv: Invalid data")
 
+    def test_non_zero_exit_with_empty_stderr_names_the_status(self):
+        run = FakeRun(FakeCompleted(returncode=2, stdout="", stderr=""))
+        with self.assertRaises(FormatError) as context:
+            format.probe_streams("/library/film.mkv", run=run)
+        self.assertEqual(str(context.exception), "ffprobe exited with status 2")
+
     def test_invalid_json_is_a_format_error(self):
         run = FakeRun(FakeCompleted(stdout="not json"))
         with self.assertRaises(FormatError) as context:
             format.probe_streams("/library/film.mkv", run=run)
         self.assertIn("ffprobe JSON", str(context.exception))
+
+    def test_json_that_is_not_an_object_is_a_format_error(self):
+        run = FakeRun(FakeCompleted(stdout="[1, 2]"))
+        with self.assertRaises(FormatError) as context:
+            format.probe_streams("/library/film.mkv", run=run)
+        self.assertEqual(str(context.exception),
+                         "ffprobe did not return an ffprobe JSON object")
 
 
 class RemuxCommandTest(unittest.TestCase):
@@ -393,6 +412,7 @@ class RemuxTest(unittest.TestCase):
         format.remux(remux_plan(), "/tmp/out.mp4", log=self.log, popen=popen, poll_interval=0.5)
         self.assertEqual(popen.argv, format.remux_command(remux_plan(), "/tmp/out.mp4"))
         self.assertEqual(popen.kwargs, {"stderr": subprocess.PIPE, "text": True,
+                                        "encoding": "utf-8", "errors": "replace",
                                         "creationflags": getattr(subprocess, "CREATE_NO_WINDOW",
                                                                  0)})
         self.assertEqual(popen.process.communicate_timeouts, [0.5])
@@ -412,6 +432,12 @@ class RemuxTest(unittest.TestCase):
         with self.assertRaises(FormatError) as context:
             format.remux(remux_plan(), "/tmp/out.mp4", popen=popen)
         self.assertEqual(str(context.exception), "Conversion failed!")
+
+    def test_non_zero_exit_with_empty_stderr_names_the_status(self):
+        popen = FakePopen(FakeProcess(returncode=3, stderr=""))
+        with self.assertRaises(FormatError) as context:
+            format.remux(remux_plan(), "/tmp/out.mp4", popen=popen)
+        self.assertEqual(str(context.exception), "ffmpeg exited with status 3")
 
     def test_missing_ffmpeg_names_the_setting(self):
         popen = FakePopen(error=FileNotFoundError(2, "No such file or directory"))

@@ -162,14 +162,21 @@ def _first_with_codec(candidates, allowed):
     return None
 
 
+def _accepted_extensions():
+    """Return const.LIBRARY_EXTENSIONS as a readable list: ".m4v, .mkv, .mov and .mp4"."""
+    names = sorted(const.LIBRARY_EXTENSIONS)
+    if len(names) < 2:
+        return "".join(names)
+    return "%s and %s" % (", ".join(names[:-1]), names[-1])
+
+
 def classify(path, probe=None, ffmpeg=const.DEFAULT_FFMPEG):
     """Return the Plan for path; never raises (a probe failure falls back to the extension)."""
     name = os.path.basename(path)
     run_probe = probe or probe_streams
     extension = os.path.splitext(name)[1].lower()
     if extension not in const.LIBRARY_EXTENSIONS:
-        return _refuse(path, name, "unsupported file type (only .mp4 .m4v .mov .webm .ts and "
-                                   ".mkv are)")
+        return _refuse(path, name, "unsupported file type (only %s are)" % _accepted_extensions())
     remuxable = extension == ".mkv"
     try:
         info = run_probe(path, ffmpeg=ffmpeg)
@@ -266,7 +273,10 @@ def remux(plan, destination, ffmpeg=const.DEFAULT_FFMPEG, log=None, should_abort
     argv = remux_command(plan, destination, ffmpeg=ffmpeg)
     started = time.monotonic()
     try:
-        process = popen(argv, stderr=subprocess.PIPE, text=True,
+        # ffmpeg writes UTF-8 stderr (it echoes the file name) regardless of the locale, so
+        # decode it as UTF-8 and never raise on a stray byte.
+        process = popen(argv, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                        errors="replace",
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except FileNotFoundError:
         raise FormatError("ffmpeg was not found; install ffmpeg or set its path in Diop settings")
