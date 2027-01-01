@@ -74,8 +74,9 @@ Stdlib only (`argparse`, `hashlib`, `pathlib`, `shutil`, `xml.etree.ElementTree`
 CLI: `python3 tools/build_repo.py [--out DIR]`, default `--out dist`, repo root derived from
 `__file__`, and a relative `--out` resolves against that repo root. Functions kept small and pure
 for the unit tests: `find_addons(root)`, `read_addon(addon_dir)`,
-`build_zip(addon_dir, addon_id, version, out_dir)`, `render_addons_xml(addon_dirs)`,
-`build(root, out)`.
+`build_zip(addon_dir, addon_id, version, out_dir)`, `render_addons_xml(addon_sources)` (the raw
+`addon.xml` texts, excluding `repository.*` ids; raises `BuildError` when the distributed list is
+empty), `build(root, out)`.
 
 - **Discover** add-ons as immediate subdirectories of the repo root containing `addon.xml`,
   sorted by name (today `plugin.video.diop`, `repository.diop`).
@@ -94,11 +95,12 @@ for the unit tests: `find_addons(root)`, `read_addon(addon_dir)`,
   relative posix path, `ZIP_DEFLATED`, fixed entry timestamp `(1980, 1, 1, 0, 0, 0)` so a rebuild
   is byte-identical. Skip `__pycache__/`, `*.pyc`, and dotfiles (`.*`) at any depth.
 - **`addons.xml`**: `<?xml version="1.0" encoding="UTF-8"?>` then `<addons>`, containing the
-  `<addon …>…</addon>` element of each distributed add-on textually — the source file minus its
-  XML declaration, indented two spaces — and skipping `repository.*` add-ons (as the official Kodi
-  repository does: the repository add-on is installed once by hand, not offered by its own index).
-  Raise `BuildError` if the distributed list is empty.
-- **`addons.xml.md5`**: lowercase hex MD5 of the exact `addons.xml` bytes plus a trailing `\n`.
+  `<addon …>…</addon>` element of each distributed add-on textually — the raw `addon.xml` source
+  text taken as input minus its XML declaration, indented two spaces — and skipping `repository.*`
+  add-ons (as the official Kodi repository does: the repository add-on is installed once by hand,
+  not offered by its own index). Raise `BuildError` if the distributed list is empty.
+- **`addons.xml.md5`**: lowercase hex MD5 of the exact `addons.xml` bytes — the bytes are hashed
+  alone, without the newline — written as the hex digest followed by one trailing `\n`.
 - Print the written paths; exit non-zero with a message on `BuildError`.
 
 Output layout (all of it served at `https://madesroches.github.io/diop/`):
@@ -121,7 +123,7 @@ Two jobs on `ubuntu-latest`:
   `python3 -m unittest discover -s tests`, `python3 tools/build_repo.py --out dist`, then
   `actions/upload-pages-artifact@v5` with `path: dist`.
 - **deploy** (`needs: build`, `environment: {name: github-pages, url: ${{ steps.deployment.outputs.page_url }}`):
-  `actions/deploy-pages@v5`.
+  `actions/deploy-pages@v5` with `id: deployment`.
 
 The deploy only happens from `main`, so the site first appears after the PR merges.
 
@@ -200,8 +202,9 @@ which puts `<repo>/tools` at the front of `sys.path` before importing `build_rep
   as an `<addons>` root holding the plugin `addon` element (id/version intact) and no repository
   element, and the declaration appears once; an empty distributed list raises `BuildError`.
 - `build`: fixture repo → `addons.xml`, `addons.xml.md5` equal to the hex MD5 of the exact
-  `addons.xml` bytes, `<id>/<id>-<version>.zip` for both add-ons, and a stale file left in the
-  output directory from a prior run is gone (rebuilding over a previous build's output succeeds).
+  `addons.xml` bytes followed by one trailing `\n`, `<id>/<id>-<version>.zip` for both add-ons,
+  and a stale file left in the output directory from a prior run is gone (rebuilding over a
+  previous build's output succeeds).
   A non-empty pre-existing output directory without the `.diop-build` marker — a fixture add-on
   directory or the repo root — raises `BuildError` and its contents survive.
 - One test against the real repo: `build(repo_root, tmp)` produces
@@ -218,7 +221,8 @@ which puts `<repo>/tools` at the front of `sys.path` before importing `build_rep
    unauthenticated clone path are GitHub-side state.
 2. **Served files after the PR merges.** `curl -fsS https://madesroches.github.io/diop/addons.xml
    -o /tmp/addons.xml`, `curl -fsS https://madesroches.github.io/diop/addons.xml.md5`, then
-   `md5sum /tmp/addons.xml` matches that checksum (digest of the exact bytes), and
+   `md5sum /tmp/addons.xml` matches that checksum (digest of the exact bytes; the md5 file carries
+   one trailing newline that is not hashed), and
    `curl -fsS -o /dev/null -w '%{http_code}\n'
    https://madesroches.github.io/diop/plugin.video.diop/plugin.video.diop-0.1.0.zip` and the same
    for `repository.diop/repository.diop-0.1.0.zip` → `200`. Not automated: the deploy only runs
