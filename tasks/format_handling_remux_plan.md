@@ -124,9 +124,10 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
 - `probe_streams(path, ffmpeg=DEFAULT_FFMPEG, run=subprocess.run, timeout=const.FFPROBE_TIMEOUT)`
   → `json.loads` of
   `[ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path]`,
-  run with `creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)` (0 on POSIX) so no console
-  window appears on Windows; `run` is injectable for tests and the fake `run` must accept that
-  kwarg. `FileNotFoundError` → `FormatError("ffprobe was not found
+  run with `capture_output=True, text=True, timeout=timeout,
+  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)` (0 on POSIX) so the JSON on stdout is
+  captured and no console window appears on Windows; `run` is injectable for tests and the fake
+  `run` must accept those kwargs. `FileNotFoundError` → `FormatError("ffprobe was not found
   (looked for %s); install ffmpeg or set its path in Diop settings")`, marked with
   `error.missing = True` so `classify` can tell that case apart; any other `OSError` (a directory,
   a non-executable file) → `FormatError("ffprobe could not be run at %s; install ffmpeg or set
@@ -153,10 +154,11 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   itself), `-tag:v hvc1` only for HEVC, `-sn -dn` drops subtitles and data.
 - `remux(plan, destination, ffmpeg=..., log=None, should_abort=None, popen=subprocess.Popen,
   poll_interval=0.2)` → runs `remux_command` via `popen` (injectable) with
-  `creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)` (0 on POSIX) so no console window
-  appears on Windows; the fake `popen` in tests must accept those kwargs. It polls `communicate` in
-  `poll_interval` slices so `should_abort()` (the session's `_abort_event.is_set`) terminates
-  ffmpeg, waits for it (killing it after a short timeout) and raises
+  `stderr=subprocess.PIPE, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)` (0
+  on POSIX) so stderr is captured and no console window appears on Windows; the fake `popen` in
+  tests must accept those kwargs. It polls `communicate` in `poll_interval` slices so
+  `should_abort()` (the session's `_abort_event.is_set`) terminates ffmpeg, waits for it (killing
+  it after a short timeout) and raises
   `FormatError("cast aborted while remuxing")`; `FileNotFoundError` from `popen` →
   `FormatError("ffmpeg was not found; install ffmpeg or set its path in Diop settings")`, any
   other `OSError` → `FormatError("ffmpeg could not be run at <path>; install ffmpeg or set its
@@ -202,9 +204,9 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   Everything after that is unchanged, so a refusal or remux failure goes through the existing
   `start()` → `_handle_start_failure` path: `diop: cast failed: <message>` at `error`, state
   `failed`, no receiver or media server touched. An abort during remux lands there with
-  `_abort_event` set and ends `idle`, as an abort during `connect()` does today. `start()`'s
-  generic `except Exception` branch raises `CastError("cast aborted")` when `_abort_event` is set,
-  as `_handle_start_failure` already tests that flag.
+  `_abort_event` set and ends `idle`, as an abort during `connect()` does today: `_run_start`
+  converts `FormatError` to `CastError`, and `_handle_start_failure` decides `idle` vs `failed`
+  from `_abort_event`.
 - `_close_resources` (`:250`) also swaps out `self._temp_dir` and, after stopping the server,
   `shutil.rmtree(temp_dir)` inside a `try`/`except Exception` that logs at `debug`. It is the single
   cleanup site: `_do_teardown` calls it on every path (stop, idle, failure, disconnect) and
@@ -338,19 +340,21 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
     file with ffprobe" otherwise.
   - `ffprobe_executable`: `"ffmpeg"` → `"ffprobe"`; `C:\tools\ffmpeg.exe` → `C:\tools\ffprobe.exe`;
     `/usr/bin/ffmpeg` → `/usr/bin/ffprobe`.
-  - `probe_streams` with a fake `run` accepting the `creationflags` kwarg: asserts the exact argv
-    (including the ffprobe path and the source path), the `creationflags` kwarg, and that the JSON
-    on stdout is returned; a fake raising `FileNotFoundError` → `FormatError` naming `ffprobe`;
-    a fake raising `PermissionError` → `FormatError` naming `ffprobe` and the settings hint;
-    non-zero return code with stderr → `FormatError` carrying the last stderr line; invalid JSON
-    → `FormatError`; `TimeoutExpired` → `FormatError`.
+  - `probe_streams` with a fake `run` accepting the `capture_output`, `text`, `timeout` and
+    `creationflags` kwargs: asserts the exact argv (including the ffprobe path and the source
+    path), those kwargs, and that the JSON on stdout is returned; a fake raising
+    `FileNotFoundError` → `FormatError` naming `ffprobe`; a fake raising `PermissionError` →
+    `FormatError` naming `ffprobe` and the settings hint; non-zero return code with stderr →
+    `FormatError` carrying the last stderr line; invalid JSON → `FormatError`; `TimeoutExpired` →
+    `FormatError`.
   - `remux_command`: exact argv for H.264+AC-3 (no `-tag:v`), for HEVC (with `-tag:v hvc1`), for
     video-only (no second `-map`), and that `-movflags +faststart`, `-c copy`, `-sn`, `-dn` are
     present and `-y`/`-nostdin` precede `-i`.
-  - `remux` with a fake `popen`: success records argv and returns; exit code 1 → `FormatError`
-    whose message contains the tail of stderr; `popen` raising `FileNotFoundError` → `FormatError`
-    naming `ffmpeg` and the setting; `popen` raising `PermissionError` → `FormatError` naming
-    `ffmpeg` and the setting; a fake whose `communicate` raises `TimeoutExpired` while
+  - `remux` with a fake `popen` accepting the `stderr`, `text` and `creationflags` kwargs: success
+    records argv and returns; exit code 1 → `FormatError` whose message contains the tail of
+    stderr; `popen` raising `FileNotFoundError` → `FormatError` naming `ffmpeg` and the setting;
+    `popen` raising `PermissionError` → `FormatError` naming `ffmpeg` and the setting; a fake whose
+    `communicate` raises `TimeoutExpired` while
     `should_abort` returns True → `terminate()` was called and `FormatError("cast aborted while
     remuxing")` is raised.
   - `prepare` with fake `probe`/`popen`: `play` returns `Prepared(path, content_type, None)` and
@@ -430,3 +434,12 @@ does not need one.
    Not automated: needs the physical Streamer and a reachable ffmpeg.
 
 ## Open Questions
+
+- **Remuxing blocks Kodi with no progress and no cancel** — whether to add a
+  user-cancellable, progress-reporting path (e.g. `/cast` returning before the remux, or a Kodi
+  progress dialog with a cancel button that posts `/stop`), or to accept that a feature-length
+  remux blocks `default.py:_play` in `control.cast_file` for up to `const.CAST_REQUEST_TIMEOUT`
+  with no feedback. The code cannot settle it: `_play` blocks before `setResolvedUrl` and the only
+  `/stop` callers are `_stop` (a listing item, unreachable while `_play` is blocked) and
+  `service.py` on Kodi shutdown, and a second `/cast` waits behind `SessionManager._cast_lock`, so
+  the abort path the plan relies on has no reachable caller during the remux.
