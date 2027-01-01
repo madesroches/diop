@@ -1,135 +1,118 @@
 # Design notes
 
 Working notes for what Diop is meant to be and why. Kept current as decisions are made; open
-questions live at the bottom.
+questions live at the bottom. The earlier iroh-first design is archived in
+[archive/design-iroh.md](archive/design-iroh.md).
 
 ## Goal
 
-Play video on a Google TV Streamer (and Android TV boxes generally) sent from the computers you own
-over iroh: addressed by node key, direct on the home network when it can be, through a relay when it
-has to be, with no port forwarding, no account, no cloud.
+Play video held on the library machine on the living-room TV (Google TV Streamer) from Kodi, over
+the home LAN, with no server in the middle, no account, no cloud. First milestone: a Kodi video
+add-on on the library machine that casts to the Streamer's built-in Cast receiver. LAN only;
+remote access is deferred.
 
-First milestone: a viewer-only app that plays what another machine offers. Publishing from the TV is
-out of scope.
+## Why the Streamer's Cast receiver, not a custom TV app
+
+The Streamer already ships the player: a Chromecast receiver (Cast v2 over TLS on `:8009`,
+eureka/DIAL over HTTP on `:8008`). A Kodi add-on can drive it and serve the file over LAN HTTP.
+That removes the standalone Android TV app, the Rust core, the NDK toolchain, sideloading and the
+Play Store from the first milestone. The costs are the receiver's format support and its trust
+model; the add-on works around them rather than solving them (see Playback).
+
+## Topology
+
+- **Kodi add-on** (`plugin.video.diop`), Python 3, on the library machine. It is the whole app:
+  it serves the media over LAN HTTP, drives the receiver over Cast v2, and keeps Kodi's player
+  state so a remote (Yatse) works.
+- **TV**: Google TV Streamer running the built-in Cast Default Media Receiver. Nothing is
+  installed or modified on it.
+- The picture is on the TV only; the library machine does not decode the video (see Control).
 
 ## Target and toolchain
 
-- Device: Google TV Streamer (Android 14, arm64-v8a, 4 GB RAM, hardware H.264/HEVC/AV1). Sideload
-  over ADB while it is one person's app.
-- `targetSdk 37` from the start, `compileSdk 37`, NDK r28+ so the native libraries are 16 KB
-  page-size aligned. Play accepts 37 while the TV floor is 34; targeting it early avoids a retrofit.
-- Rust core builds for `aarch64-linux-android` with `cargo-ndk`; UI in Kotlin with Compose for TV.
-  (Open: Flutter with a Dart binding, as Mydia does.)
-- The Android app is the display node (below), and its player is the only player on the TV, so the
-  UI choice is a real decision, not something a Kodi display bridge hides.
+- Kodi 21+ (Python 3). Add-on id `plugin.video.diop`, extension point
+  `xbmc.python.pluginsource` with `provides video`; a context-menu item ("Play on the living-room
+  TV") on library videos is the primary entry point, with the same action from the add-on's own
+  listing if Kodi does not hand the add-on the library path reliably.
+- No native code in the add-on; pure Python standard library only. The Cast protocol needs a
+  few lines of protobuf wire format for the message envelope and JSON payloads — too small to
+  justify vendoring pychromecast with protobuf, zeroconf and casttube into a Kodi add-on.
+- Target device: Google TV Streamer (Android 14, arm64-v8a, 4 GB RAM, hardware H.264/HEVC/AV1).
 
-## Android 17 local network permission
+## Discovery and pairing
 
-`ACCESS_LOCAL_NETWORK` is a runtime permission in the `NEARBY_DEVICES` group, enforced for apps
-targeting API 37 on Android 17. It gates all traffic to local addresses: TCP and UDP in both
-directions, mDNS, `.local` names.
-
-- Declare it and request it at runtime. After repeated denials the system stops prompting, so the
-  denied state needs a route to app settings.
-- Treat everything below API 37 as granted: `checkSelfPermission` returns denied there and there is
-  no dialog to show. Gate on `Build.VERSION.SDK_INT >= 37`.
-- Ask before iroh dials, not after a timeout: a blocked TCP connect times out and blocked UDP
-  returns `EPERM`.
-- Denial must not dead-end. Relay traffic is internet traffic, so streaming over the relay still
-  works; that is the fallback and the prompt should say so.
-- Play Console declaration (effective 25 August 2027 for apps targeting 37+): the permission is
-  core functionality, and the system pickers (`NsdManager`, Cast Output Switcher) cannot replace it
-  because iroh peers authenticate by key, either side may dial, and inbound LAN connections are part
-  of the protocol.
-
-## Transport
-
-iroh, by node key. Two candidates, not yet chosen:
-
-- `iroh-live` (Media over QUIC): live streams, one QUIC stream per track, and its Android demo
-  proves hardware H.264 and zero-copy rendering. Early tech preview, not on crates.io, git
-  dependencies.
-- `iroh-blobs` with range reads: files, verified streaming, seeking.
-
-## Nodes and bridges
-
-- **Node** — an iroh endpoint that moves bytes. A **source node** holds media and answers range
-  reads; a **display node** pulls ranges from a source node and hands them to a player. A node
-  knows nothing about Kodi or about any bridge.
-- **Bridge** — a UI adapter that lets an existing front-end use a node. A **source bridge** (a
-  Kodi video add-on next to the library) registers file paths with the source node and asks it to
-  cast. A bridge never moves media and holds no iroh binding; the node holds the native code.
-
-Kodi runs on the office machine that holds the library, so the Kodi video add-on is a source
-bridge and shares a box with the source node. The display node is a standalone Android app on the
-table TV. There is no display bridge in the first milestone: Kodi is not installed on the TV, and a
-bridge is only needed where a front-end runs.
-
-The seam is loopback HTTP on the office machine:
-
-- Source node: `POST /offer {path, title, duration}` — the source bridge registers a file; the node
-  serves it as range reads over iroh.
-- Source node: `POST /cast {path, display?}` — the source bridge asks the node to tell a configured
-  display node to play that path. `display` defaults to the configured display node.
-- Source node: playback control (pause, seek, stop), relayed to the display node.
-
-Yatse drives Kodi over JSON-RPC and knows nothing about diop. The add-on keeps Kodi in a playing
-state (a `setResolvedUrl` stub or player state) while the picture is on the TV, so Yatse's
-scrubber and transport buttons keep working; the add-on relays them through the source node. The
-node app, not Kodi, carries the Android 17 `ACCESS_LOCAL_NETWORK` prompt. A Kodi VFS add-on would
-make `iroh://` a filesystem, but VFS add-ons are C++; the loopback cast path gets seeking without
-native code inside Kodi.
-
-Names, so they stay straight: source node, display node, source bridge. "Stream writer" was the
-working label for a bridge; a bridge never writes media, the node moves it.
-
-## Pairing and control
-
-The display node's endpoint key lives in the app's persistent storage, so its node id is static:
-configure it once and it survives reboots, re-installs of the app and IP changes. The source node's
-config lists the display nodes it may cast to; most households have one.
-
-- First-time setup: the source node browses display nodes on the local network (mDNS/DNS-SD) and
-  the picker writes the chosen node id into config. Nobody types an address.
-- At cast time the source node dials the configured node id: mDNS resolves the LAN address at
-  home, a relay when it is not, with no discovery step in the hot path.
-- The display node accepts a cast from a trusted source and confirms on the TV the first time.
-  Being on the same Wi-Fi must not be enough to drive the screen.
-- Revoking a source is removing it from the display node's trusted list. Replacing the display's
-  key changes its node id, so configured sources add the new one.
-
-Tickets, QR codes and short claim codes are deferred. A node ticket is 63 to 135+ characters of
-base32, so it is an off-LAN escape hatch, not a pairing mechanism, and no phone sits in the pairing
-path or the media path.
+- The Streamer advertises `_googlecast._tcp.local` via mDNS. The add-on finds it with a small
+  pure-Python multicast DNS query (no `avahi`, no `zeroconf` dependency) and lets the user pick a
+  device once; the chosen host (here `192.168.2.157`) and friendly name ("Salle de séjour") are
+  stored in add-on settings.
+- Cast has no pairing or auth: anyone on the LAN can drive the receiver. That is accepted for
+  now; the LAN is the trust boundary.
 
 ## Playback
 
-The TV displays. The display node plays with ExoPlayer/Media3 and hardware decode, reading ranges
-from the source node over iroh through a custom Media3 `DataSource`, so seeking, buffering and
-bitrate switching behave normally without a loopback HTTP server on the TV. With no display bridge
-there is no loopback consumer on the TV; a `GET /stream/<id>` server only returns if one appears.
+- The Streamer fetches the media directly from the library machine: a threaded HTTP server inside
+  the add-on, bound to the LAN interface on a random port, Range support, serving only the file
+  being cast. No loopback on the TV, no relay of bytes through Kodi.
+- Cast session: Default Media Receiver (`CC1AD845`); `LOAD` with `contentId` = the LAN URL,
+  then `PLAY` / `PAUSE` / `SEEK` / `STOP` on the media transport.
+- Format reality: the receiver's documented containers are MP4, WebM and MP2T, audio
+  AAC/MP3/Opus/Vorbis/FLAC/WAV (AC-3/E-AC-3 only as passthrough), and the Streamer decodes
+  H.264, HEVC Main/Main10, VP9 and AV1 up to 4K60. No MKV, no DTS. Kodi libraries are mostly MKV
+  with AC-3/DTS and PGS/SRT subtitles, so the add-on classifies each file at cast time:
+  - castable as-is: MP4/WebM/MP2T with supported codecs;
+  - remux: MKV with H.264/HEVC + AAC/AC-3 → MPEG-TS or MP4 stream copy, SRT → WebVTT sidecar;
+  - refuse with a clear message: DTS-only audio, PGS-only subtitles (open: transcode to AAC).
+  Remuxing uses ffmpeg on the library machine (open: require it, vendor it, or refuse without).
 
-## Play Store
+## Control (Yatse stays working)
 
-- No policy blocks P2P, QUIC or native Rust. The gates are 16 KB page sizes, the Android TV quality
-  guidelines (leanback launcher, banner, D-pad navigation), the local network declaration, and
-  content rights.
-- Data safety: iroh's default relays are third-party infrastructure. Declare that, or run a relay
-  of our own.
-- A new personal developer account needs closed testing with 12 testers for 14 days before
-  production.
+- Yatse drives Kodi over JSON-RPC and must not need to know about diop.
+- Kodi's player must be active with the real duration for the scrubber and transport buttons to
+  work. The add-on resolves a silent, seekable stub stream with the item's title/art/duration
+  (served by the same add-on HTTP server); it then mirrors Kodi's player state to the Cast
+  session (play/pause/seek/stop) and corrects drift, and mirrors Cast-side pause/resume/seek back
+  to Kodi.
+- Rejected: letting Kodi play the real file too. It gives perfect player state for free, but the
+  library machine would decode and render the video beside the TV, and the two clocks still drift.
+
+## Android and the Play Store
+
+No longer applicable: the display node is Google's built-in receiver and the add-on runs inside
+Kodi on a computer. The `ACCESS_LOCAL_NETWORK` runtime permission (apps targeting API 37) would
+only matter if Kodi itself ran on the TV; it does not in this design. No 16 KB page alignment,
+no Play Store declaration.
 
 ## Prior art
 
-- Mydia (AGPL-3.0): an Android TV player that streams over iroh. Its remote-access doc is the
-  closest architecture writeup; read for design only, no code from it.
-- iroh-live's Android demo: watch, publish and call; phone UI, not TV.
-- Lithium: iroh remote access on the server side; its apps do not use it yet.
+- Yatse Pro already streams Kodi (and Plex/Emby/Jellyfin) media to Chromecast from the phone,
+  using Kodi's web server `/vfs` (sources need `allowsharing`) or its UPnP server, with no
+  transcoding. Closest existing solution; but it starts the cast from the phone, not from Kodi,
+  and leaves Kodi with no player state.
+- No Cast sender add-on in the official Kodi repo (Omega, 2394 add-ons). The only cast add-on
+  there is TubeCast, a YouTube receiver (casts *to* Kodi). Kodi core has no Cast sender; the
+  forum request has been dormant since 2021 (blocked on an open-source library and transcoding).
+- Kastodi (`script.kastodi`, 2016, Python 2, vendored pychromecast) is the only Kodi-to-Chromecast
+  add-on attempt; abandoned before any release.
+- `playercorefactory.xml` can hand a file to an external Cast CLI (`castnow`, `catt`,
+  `mkchromecast`): works, but no Kodi integration or player state.
+- FCast (open casting protocol): Android TV receiver and an unofficial, alpha Kodi receiver (the
+  other direction); no Kodi sender.
+- Kodi on the Streamer itself (arm64 APK sideload) plus an SMB/UPnP share: zero code, all
+  codecs, but the TV runs Kodi.
+- pychromecast (MIT): a Python Cast v2 client, including the CastMessage envelope and the
+  receiver/media namespaces; read for protocol shape, not vendored.
+- The iroh-first design and its prior art (Mydia, iroh-live, Lithium) are in
+  [archive/design-iroh.md](archive/design-iroh.md).
 
 ## Open questions
 
-- Live (`iroh-live`) or files (`iroh-blobs`) first?
-- Kotlin Compose for TV, or Flutter like Mydia?
-- Whether a display bridge (Kodi installed on the TV) ever returns.
-- iroh's public relays, or a relay we run?
-- Distribution: sideload, F-Droid, Play Store?
+- Does the Streamer's media shell play MKV/HEVC directly (test with a real file), or only the
+  documented MP4/WebM/MP2T?
+- Media server: the add-on's own HTTP server, or Kodi's web server `/vfs` (needs `allowsharing`;
+  the way Yatse does it)?
+- ffmpeg on the library machine: require it, vendor it, or refuse without it?
+- Stub player: confirm a silent stream keeps Yatse's scrubber and transport happy on Kodi 21, and
+  what the library machine's screen shows during a cast.
+- Subtitles: SRT → WebVTT sidecar first; what to do with PGS?
+- Remote access: iroh returns later as a second transport, or not at all?
+- More than one TV?
