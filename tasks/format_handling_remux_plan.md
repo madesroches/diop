@@ -28,7 +28,7 @@ same one-file-per-cast HTTP server and deleted on teardown.
   `const.CAST_REQUEST_TIMEOUT` (60 s) for the `/cast` reply; `_play` in `default.py` surfaces a
   failure as a Kodi notification.
 - `plugin.video.diop/resources/settings.xml` — four settings: `library_dir`, `device_host`,
-  `device_name`, `bind_host`; `kodi.settings()` (`kodi.py:29-42`) reads them.
+  `device_name`, `bind_host`; `kodi.settings()` (`kodi.py:30-43`) reads them.
 - `docs/design.md` → Playback lists the format reality and carries the two open questions this
   issue settles (the MKV classification table and ffmpeg policy); `docs/cast-notes.md` → "Experiment:
   MKV/HEVC direct playback" is still unanswered, and the receiver measurement records
@@ -69,7 +69,7 @@ MP3/Opus/FLAC (Vorbis cannot go into MP4). Supported subtitles: SRT (`subrip`) a
 | MKV | VP8 video, or Vorbis-only audio | – | – | refuse: cannot be stream-copied into MP4 |
 | MKV | in the MP4-copyable set | supported | supported | remux to MP4, subtitles dropped (`-sn`) |
 | anything else (e.g. `.avi`) | – | – | – | refuse: unsupported file type |
-| MKV, no `ffprobe` | – | – | – | refuse: remuxing MKV needs ffmpeg/ffprobe |
+| MKV, no `ffprobe` | – | – | – | refuse: remuxing MKV needs ffprobe (install ffmpeg or set its path in settings) |
 
 Cover art is skipped: a video stream with `disposition.attached_pic == 1` is not the film's video
 stream. A file with no video stream at all is refused.
@@ -91,8 +91,8 @@ label and what would be needed:
 - `cannot cast <name>: MKV with VP8 video or Vorbis-only audio cannot be stream-copied into MP4 (H.264, HEVC, VP9, AV1, AAC, AC-3, E-AC-3, MP3, Opus and FLAC can)`
 - `cannot cast <name>: no video stream found`
 - `cannot cast <name>: unsupported file type (only .mp4 .m4v .mov .webm .ts and .mkv are)`
-- `cannot cast <name>: remuxing MKV needs ffprobe, which is unavailable` when `ffprobe` was not
-  found
+- `cannot cast <name>: remuxing MKV needs ffprobe; install ffmpeg or set its path in Diop
+  settings` when `ffprobe` was not found
 - `cannot cast <name>: could not inspect the file with ffprobe (<probe error>)` when the probe
   failed for any other reason
 - `cannot cast <name>: <ffmpeg's own error line>` when the remux itself fails
@@ -146,7 +146,9 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   itself), `-tag:v hvc1` only for HEVC, `-sn -dn` drops subtitles and data, `+faststart` puts the
   moov atom in front so the receiver reads the exact duration without seeking to the end.
 - `remux(plan, destination, ffmpeg=..., log=None, should_abort=None, popen=subprocess.Popen,
-  poll_interval=0.2)` → runs `remux_command` via `popen` (injectable), polling `communicate` in
+  poll_interval=0.2)` → runs `remux_command` via `popen` (injectable) with
+  `creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)` (0 on POSIX) so no console window
+  appears on Windows; the fake `popen` in tests must accept those kwargs. It polls `communicate` in
   `poll_interval` slices so `should_abort()` (the session's `_abort_event.is_set`) terminates
   ffmpeg and raises `FormatError("cast aborted while remuxing <name>")`; `FileNotFoundError` from
   `popen` → `FormatError` saying ffmpeg was not found and naming `ffmpeg` plus the settings
@@ -160,6 +162,9 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   `<temp dir>/<source stem>.mp4` (so the media URL and logs keep the film's name), `remux(...)`,
   and the temp dir removed again if the remux raises; then
   `Prepared(destination, "video/mp4", temp dir)`.
+
+`<name>` in every refusal and remux message is `os.path.basename(path)`, so a notification never
+carries the library directory.
 
 ### Session integration (`session.py`)
 
@@ -186,7 +191,7 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   `failed`, no receiver or media server touched. An abort during remux lands there with
   `_abort_event` set and ends `idle`, as an abort during `connect()` does today.
 - `_close_resources` (`:250`) also swaps out `self._temp_dir` and, after stopping the server,
-  `shutil.rmtree(temp_dir, ignore_errors=True)` with a `debug` log on failure. It is the single
+  `shutil.rmtree(temp_dir)` inside a `try`/`except Exception` that logs at `debug`. It is the single
   cleanup site: `_do_teardown` calls it on every path (stop, idle, failure, disconnect) and
   `_handle_start_failure` calls it again after teardown, so the remuxed file is deleted once the
   media server that served it is closed.
@@ -266,6 +271,7 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
 
 - ffmpeg and ffprobe are required on the library machine and never vendored; without ffprobe an
   extension-only fallback casts supported extensions as-is and refuses MKV.
+- Subtitle sidecars (SRT→WebVTT) and transcoding for DTS/PGS-only files are deferred.
 
 ## Documentation
 
@@ -307,10 +313,12 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
     `DTS`; mkv H.264+AC-3+PGS-only subtitles → `refuse`, reason naming `PGS`; mkv H.264+AC-3+SRT
     subtitle → `remux`; mkv H.264+AC-3+WebVTT subtitle → `remux`; mkv H.264+Vorbis-only →
     `refuse`; mkv VP8 video → `refuse`; mkv MPEG-2 video → `refuse` naming `MPEG-2`; mkv with no
-    video stream → `refuse`; `.avi` → `refuse` naming the file type.
+    video stream → `refuse`; `.avi` → `refuse` naming the file type; every refusal reason names the
+    file and not the library directory.
   - probe failure fallback: a `probe` raising `FormatError` gives `play` for `.mp4`/`.webm`/`.ts`
-    and `refuse` for `.mkv`, with the "needs ffprobe, which is unavailable" wording when the error
-    is the probe's not-found one and "could not inspect the file with ffprobe" otherwise.
+    and `refuse` for `.mkv`, with the "remuxing MKV needs ffprobe; install ffmpeg or set its path in
+    Diop settings" wording when the error is the probe's not-found one and "could not inspect the
+    file with ffprobe" otherwise.
   - `ffprobe_executable`: `"ffmpeg"` → `"ffprobe"`; `C:\tools\ffmpeg.exe` → `C:\tools\ffprobe.exe`;
     `/usr/bin/ffmpeg` → `/usr/bin/ffprobe`.
   - `probe_streams` with a fake `run`: asserts the exact argv (including the ffprobe path and the
@@ -363,10 +371,14 @@ possible. From this box (WSL2 on the Windows Kodi machine): the Streamer answers
 `192.168.2.157:8008/8009`, WSL has `ffmpeg 6.1` (`libx264`, `ac3`, `dca`, `srt`, `ass`, `dvdsub`
 encoders), and a live cast must be driven by **Windows Python**
 (`C:\Users\mades\scoop\apps\python\current\python.exe`) because WSL2's NAT address is not
-reachable from the Streamer. There is no `ffmpeg.exe` on Windows, so step 2's fallback (remux from
-WSL, cast the MP4 from Windows Python) is the only live check that does not need one.
+reachable from the Streamer. Fixtures therefore live in the Windows-visible directory
+`C:\Users\mades\diop-fixtures` (`/mnt/c/Users/mades/diop-fixtures` from WSL), and step 2 needs
+a Windows ffmpeg build: unpack a static build with `ffmpeg.exe` and `ffprobe.exe` side by side
+under `C:\Users\mades\ffmpeg\bin\`. If none can be obtained, step 2's fallback (remux from WSL
+into that same fixture directory, cast the MP4 from Windows Python) is the only live check that
+does not need one.
 
-1. **Fixtures (WSL, scratch root)** — 20 s test MKVs:
+1. **Fixtures (WSL, `/mnt/c/Users/mades/diop-fixtures`)** — run from that directory, 20 s test MKVs:
    - `ffmpeg -y -f lavfi -i testsrc=size=640x360:rate=25 -f lavfi -i
      sine=frequency=440:sample_rate=48000 -t 20 -c:v libx264 -preset ultrafast -pix_fmt yuv420p
      -c:a ac3 -b:a 192k -f matroska mkv-h264-ac3.mkv`
@@ -378,19 +390,23 @@ WSL, cast the MP4 from Windows Python) is the only live check that does not need
    `format`, run with `PYTHONPATH=plugin.video.diop/resources/lib` — expected: `remux` for
    `mkv-h264-ac3.mkv`, `refuse` naming `DTS` for `mkv-h264-dts.mkv`, `refuse` naming `ASS` for
    `mkv-h264-ac3-ass.mkv`. Catches what a fake probe cannot: real ffprobe codec names and JSON.
-2. **MKV (H.264 + AC-3) plays on the Streamer via remux, with the correct duration** — with a
-   Windows ffmpeg/ffprobe (downloaded static build in the scratch root) run the live cast from
-   Windows Python: `CastSession(library_dir, "192.168.2.157", log=print)` on `mkv-h264-ac3.mkv`,
-   poll `status()` for ~25 s, then `stop()`. Expected log: `diop: remuxing mkv-h264-ac3.mkv
-   (video=h264, audio=ac3) to ...`, `diop: remux finished in ...s`, `state connecting ->
-   launching -> loading -> buffering -> playing`, a `MEDIA_STATUS` with `media.duration` ≈ 20 and
+2. **MKV (H.264 + AC-3) plays on the Streamer via remux, with the correct duration** — run the
+   live cast from Windows Python: `CastSession(r"C:\Users\mades\diop-fixtures",
+   "192.168.2.157", log=print, ffmpeg=r"C:\Users\mades\ffmpeg\bin\ffmpeg.exe")` on
+   `mkv-h264-ac3.mkv` (`ffprobe.exe` is derived from that `ffmpeg` directory by
+   `ffprobe_executable`), poll `status()` for ~25 s, then `stop()`. Expected log: `diop: remuxing
+   mkv-h264-ac3.mkv (video=h264, audio=ac3) to ...`, `diop: remux finished in ...s`, `state
+   connecting -> launching -> loading -> buffering -> playing`, a `MEDIA_STATUS` with
+   `media.duration` ≈ 20 and
    `GET /<token>/mkv-h264-ac3.mp4 ... 206` from `192.168.2.157`, the picture on the TV, and no
    `diop-remux-*` directory left after `stop()`. The two `diop: remux*` lines and the no
    `diop-remux-*` directory check apply only to the primary path; in the fallback the session
    takes the extension-only `PLAY` path (no remux line, no temp dir). If no Windows ffmpeg can be
-   obtained: run `format.remux_command` from WSL ffmpeg to produce the MP4 and live-cast that MP4
-   from Windows Python — that still proves the receiver decodes AC-3 in the remuxed MP4 and
-   reports the right duration. Record the observed `MEDIA_STATUS` payload in `docs/cast-notes.md`.
+   obtained: run `format.remux_command` from WSL ffmpeg to produce the MP4 in
+   `/mnt/c/Users/mades/diop-fixtures` and live-cast that MP4 from Windows Python with
+   `library_dir=r"C:\Users\mades\diop-fixtures"` and no `ffmpeg=` — that still proves the receiver
+   decodes AC-3 in the remuxed MP4 and reports the right duration. Record the observed
+   `MEDIA_STATUS` payload in `docs/cast-notes.md`.
    Not automated: needs the physical Streamer and a reachable ffmpeg.
 
 ## Open Questions
