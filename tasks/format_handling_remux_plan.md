@@ -312,6 +312,7 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   subtitles (an `.mp4` with `mov_text`, a `.ts` with DVB/teletext), and this change carries no
   subtitle track at all (`-sn` drops them in the remux); subtitle sidecars (SRT→WebVTT) and
   transcoding stay deferred.
+- Implementation: when ffprobe or ffmpeg exits non-zero with empty stderr the message falls back to `ffprobe exited with status N` / `ffmpeg exited with status N` rather than an empty reason (the plan pinned only the last-stderr-line case), and `probe_streams` rejects a JSON report that is not an object with a `FormatError` so `classify` keeps its never-raises promise.
 
 ## Documentation
 

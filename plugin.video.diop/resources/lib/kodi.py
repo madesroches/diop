@@ -34,11 +34,13 @@ def settings():
     device_host = addon.getSetting("device_host") or const.DEFAULT_DEVICE_HOST
     device_name = addon.getSetting("device_name") or const.DEFAULT_DEVICE_NAME
     bind_host = addon.getSetting("bind_host")
+    ffmpeg_path = addon.getSetting("ffmpeg_path")
     return {
         "library_dir": library_dir,
         "device_host": device_host,
         "device_name": device_name,
         "bind_host": bind_host,
+        "ffmpeg_path": ffmpeg_path or const.DEFAULT_FFMPEG,
     }
 
 

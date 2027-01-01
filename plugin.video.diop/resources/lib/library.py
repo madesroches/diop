@@ -31,7 +31,7 @@ def list_videos(library_dir):
     for name in entries:
         if name.startswith("."):
             continue
-        if os.path.splitext(name)[1].lower() not in const.MIME_TYPES:
+        if os.path.splitext(name)[1].lower() not in const.LIBRARY_EXTENSIONS:
             continue
         try:
             if not os.path.isfile(os.path.join(library_dir, name)):

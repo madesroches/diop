@@ -1,10 +1,12 @@
 """One cast from request to teardown: media server, Cast client, state machine."""
 
 import json
+import shutil
 import threading
 import time
 
 import const
+import format
 import library
 import media_server
 from cast import CastClient, CastError
@@ -17,12 +19,15 @@ def _silent(message, level="info"):
 class CastSession:
     """Owns one cast: the LAN media server, the Cast connection and the receiver session."""
 
-    def __init__(self, library_dir, device_host, bind_host="", log=None, client_factory=CastClient):
+    def __init__(self, library_dir, device_host, bind_host="", log=None, client_factory=CastClient,
+                 ffmpeg=const.DEFAULT_FFMPEG, prepare=None):
         self.library_dir = library_dir
         self.device_host = device_host
         self.bind_host = bind_host
         self._log_fn = log or _silent
         self._client_factory = client_factory
+        self._ffmpeg = ffmpeg or const.DEFAULT_FFMPEG
+        self._prepare = prepare or format.prepare
 
         self._lock = threading.Lock()
         self._resource_lock = threading.Lock()
@@ -30,6 +35,7 @@ class CastSession:
         self._file = None
         self._client = None
         self._media_server = None
+        self._temp_dir = None
         self._transport_id = None
         self._session_id = None
         self._media_session_id = None
@@ -80,9 +86,18 @@ class CastSession:
             raise CastError(message)
 
     def _run_start(self, path, file_name):
+        try:
+            prepared = self._prepare(path, ffmpeg=self._ffmpeg, log=self._log_fn,
+                                     should_abort=self._abort_event.is_set)
+        except format.FormatError as error:
+            raise CastError(str(error))
+        with self._resource_lock:
+            self._temp_dir = prepared.temp_dir
+        self._check_abort()
+        content_type = prepared.content_type
         lan_ip = media_server.resolve_lan_ip(self.bind_host, self.device_host)
-        content_type = const.content_type_for(file_name)
-        server = media_server.MediaServer(path, lan_ip, content_type=content_type, log=self._log_fn)
+        server = media_server.MediaServer(prepared.path, lan_ip,
+                                          content_type=content_type, log=self._log_fn)
         with self._resource_lock:
             self._media_server = server
         server.start()
@@ -251,6 +266,7 @@ class CastSession:
         with self._resource_lock:
             server, self._media_server = self._media_server, None
             client, self._client = self._client, None
+            temp_dir, self._temp_dir = self._temp_dir, None
         if server is not None:
             try:
                 server.stop()
@@ -261,6 +277,12 @@ class CastSession:
                 client.close()
             except Exception as error:
                 self._log("diop: client close failed: %s" % error, "debug")
+        if temp_dir is not None:
+            try:
+                shutil.rmtree(temp_dir)
+            except Exception as error:
+                self._log("diop: could not remove the remuxed file at %s: %s" % (temp_dir, error),
+                          "debug")
 
     # Client callbacks ---------------------------------------------------------
 
@@ -387,12 +409,15 @@ class CastSession:
 class SessionManager:
     """Holds the single active cast session."""
 
-    def __init__(self, library_dir, device_host, bind_host="", log=None, client_factory=CastClient):
+    def __init__(self, library_dir, device_host, bind_host="", log=None, client_factory=CastClient,
+                 ffmpeg=const.DEFAULT_FFMPEG, prepare=None):
         self.library_dir = library_dir
         self.device_host = device_host
         self.bind_host = bind_host
         self._log_fn = log or _silent
         self._client_factory = client_factory
+        self._ffmpeg = ffmpeg
+        self._prepare = prepare
         self._lock = threading.Lock()
         self._cast_lock = threading.Lock()
         self._active = None
@@ -403,7 +428,8 @@ class SessionManager:
             with self._lock:
                 previous = self._active
             session = CastSession(self.library_dir, self.device_host, bind_host=self.bind_host,
-                                  log=self._log_fn, client_factory=self._client_factory)
+                                  log=self._log_fn, client_factory=self._client_factory,
+                                  ffmpeg=self._ffmpeg, prepare=self._prepare)
             with self._lock:
                 self._active = session
             if previous is not None:
