@@ -47,15 +47,18 @@ code generation.
     `resolve_lan_ip`.
   - `resources/lib/session.py` — `CastSession` (the cast state machine) and `SessionManager`
     (one active session).
+  - `resources/lib/format.py` — classification of a file for the receiver, the `ffprobe` /
+    `ffmpeg` invocations (probe, remux to a `faststart` MP4, `FormatError`), and the supported
+    container/codec sets behind `const.LIBRARY_EXTENSIONS` and `const.MIME_TYPES`.
   - `resources/lib/control.py` — the service's loopback control server (`/cast`, `/stop`,
     `/status`) and the plugin's client helpers (`cast_file`, `stop_cast`).
   - `resources/lib/library.py` — library listing, extension filter, file-name validation.
   - `resources/lib/kodi.py` — the only module that imports `xbmc*`.
   - Dependencies: `default.py` uses `kodi.py`, `control.py`, `library.py`; `service.py` uses
     `kodi.py`, `control.py`, `session.py`; `session.py` uses `cast.py`, `media_server.py`,
-    `library.py`, `const.py`; `cast.py` uses `proto.py`, `const.py`; `media_server.py`,
-    `control.py` and `library.py` use `const.py` only. Everything except `kodi.py` and the two
-    entry points is `xbmc`-free.
+    `library.py`, `format.py`, `const.py`; `format.py` uses `const.py` only; `cast.py` uses
+    `proto.py`, `const.py`; `media_server.py`, `control.py` and `library.py` use `const.py` only.
+    Everything except `kodi.py` and the two entry points is `xbmc`-free.
 - `repository.diop/` — the Kodi repository add-on that points Kodi at the GitHub Pages site; built
   like any add-on, but kept out of `addons.xml` (its zip is linked from `index.html`).
 - `tools/` — standalone stdlib scripts, **not** shipped in the add-on zip: `build_repo.py`,
@@ -84,7 +87,8 @@ code generation.
   request lines and per-frame detail are `debug`. State changes log `diop: state A -> B`; each cast
   logs exactly one `diop: timing load->playing=... currentTime>0=...` line.
 - **Errors:** one exception class per module, named `<Module>Error` — `CastError`, `ProtoError`,
-  `ControlError`, `BuildError`, `ReleaseError` — raised with a message naming the failing thing.
+  `ControlError`, `FormatError`, `BuildError`, `ReleaseError` — raised with a message naming the
+  failing thing.
   Threads and HTTP handlers catch and log rather than die (`_dispatch`, `_stream`, the control
   handlers); teardown and cleanup are best-effort (`except Exception` + `debug` log).
 - **Cast requests always go through `CastClient.request()`**, which adds a fresh positive

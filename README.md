@@ -6,14 +6,21 @@ Cast video from Kodi to a Google TV Streamer over the local network, with no ser
 
 Pre-alpha. A proof-of-concept add-on, `plugin.video.diop`, lists the video files of one directory
 and casts the chosen file to the Google TV Streamer's built-in Default Media Receiver over the
-home LAN. No discovery, no remuxing, no player state yet. The design lives in
-[docs/design.md](docs/design.md); the Cast protocol facts and the open experiments are in
-[docs/cast-notes.md](docs/cast-notes.md).
+home LAN. MP4-family (MP4/M4V/MOV), WebM and MP2T files are cast as-is, MKV files are remuxed to
+MP4 with ffmpeg on the library machine, and files the receiver cannot play (DTS-only audio, an
+MKV whose subtitles are only PGS/VobSub/ASS, other video codecs) are refused with a message
+naming the codec. No discovery, no player state yet.
+The design lives in [docs/design.md](docs/design.md); the Cast protocol facts and the open
+experiments are in [docs/cast-notes.md](docs/cast-notes.md).
 
 ## Install the proof of concept
 
 Requirements: Kodi 21+ on the machine that holds the library, and a Google TV Streamer on the same
-LAN. Pure Python standard library, nothing to compile.
+LAN. Pure Python standard library, nothing to compile. Remuxing MKV needs `ffmpeg` and its
+sibling `ffprobe` on the library machine (never vendored into the add-on): install them so they
+are on `PATH`, or set `ffmpeg_path` to the `ffmpeg` executable (`ffprobe` is taken from the same
+directory). Without `ffprobe` the add-on still casts MP4-family (MP4/M4V/MOV), WebM and MP2T files
+as-is and refuses MKV.
 
 ### From the Kodi repository (users, the default)
 
@@ -49,10 +56,18 @@ install from the repository.
    also enables its service, which owns the media HTTP server and the Cast session.
 2. In the add-on settings set `library_dir` to the directory holding the videos, and check
    `device_host` (`192.168.2.157`) and `device_name` (`Salle de séjour`). `bind_host` is only
-   needed on a machine with several network interfaces.
+   needed on a machine with several network interfaces, and `ffmpeg_path` only when `ffmpeg` is
+   not on `PATH`.
 3. Restart Kodi. The service reads the settings once at startup, so a settings change needs a
    restart.
 4. Open Video add-ons → Diop, pick a file. "Stop casting" is the first item of the listing.
+
+MP4, M4V, WebM, TS and MOV files are cast as-is; an MKV is stream-copied into a `faststart` MP4
+(no re-encode, subtitles dropped) before the TV is told to play it, so the play action blocks
+for the length of the copy and shows the "Casting …" notification only afterwards. A file the
+TV cannot play — MPEG-2/VC-1 video, DTS-only or TrueHD audio, an MKV whose subtitles are only
+PGS/VobSub/ASS — is refused with a notification naming the file and the codec; audio and
+subtitles are never transcoded.
 
 `python3 tools/cast_probe.py <host> <file>` casts one file without Kodi, for debugging the receiver
 (`--content-type`, `--connect-payload full|bare`, `--envelope full|minimal`).
@@ -86,8 +101,7 @@ casts and returns to the listing, with no Kodi player and therefore no player st
 - Player-state mirroring: Kodi play/pause/seek/stop to the Cast session, and Cast-side changes back.
 - Context-menu entry point ("Play on the living-room TV") on library videos.
 - Transport controls (play/pause/seek) in the add-on's own listing.
-- Discovery of the device (mDNS), remuxing MKV to MP4/MPEG-TS with ffmpeg, subtitles, more than one
-  TV.
+- Discovery of the device (mDNS), subtitles, more than one TV.
 
 Earlier iroh-based design (remote access, custom Android TV app):
 [docs/archive/design-iroh.md](docs/archive/design-iroh.md).

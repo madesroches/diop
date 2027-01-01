@@ -86,6 +86,57 @@ itself `IDLE`) still tears down, and there is no load deadline: a receiver stuck
 the session alive until the user stops it, while heartbeat and disconnect handling still end a cast
 whose connection dies.
 
+## Remux to MP4 (H.264 + AC-3)
+
+The receiver documents no MKV, so the add-on turns an MKV into a `faststart` MP4 with ffmpeg on
+the library machine (`resources/lib/format.py`) and serves that file to the same receiver:
+
+    ffprobe -v error -print_format json -show_format -show_streams <file>
+    ffmpeg -nostdin -hide_banner -loglevel error -y -i <file> \
+        -map 0:<video index> [-map 0:<audio index>] -c copy -sn -dn \
+        [-tag:v hvc1] -movflags +faststart <temp dir>/<stem>.mp4
+
+- `ffprobe` is taken from the same directory as the configured `ffmpeg` (`ffprobe.exe` beside
+  `ffmpeg.exe` on Windows, found by string search, not `os.path.dirname`, so a Windows setting
+  resolves the same way on POSIX). `-v error -print_format json -show_format -show_streams`
+  gives the codec names and absolute stream indices the classification table uses.
+- `-sn -dn` drops subtitles and data; `-tag:v hvc1` is added only for HEVC; the absolute
+  `-map 0:<index>` indices keep MKV cover art (`disposition.attached_pic == 1`) out of the copy.
+- The remuxed file is served as `video/mp4` (`content_type_for(".mkv")` stays
+  `application/octet-stream`), the media URL keeps the film's name (`<stem>.mp4`), and `LOAD`
+  carries `contentType "video/mp4"`.
+- The whole file is remuxed before `LOAD`: the media server takes a fixed size at construction
+  and Range must be exact, so `/cast` blocks for the copy's duration (timeout 600 s). The temp
+  directory (`tempfile.mkdtemp(prefix="diop-remux-")`) is removed, best effort, after the media
+  server is stopped; on Windows a request still streaming can keep the file open and the
+  directory is then left behind.
+
+Measured on the Google TV Streamer (`192.168.2.157`), fixture `mkv-h264-ac3.mkv` (20 s 640x360
+H.264 + AC-3, synthesized with ffmpeg's `testsrc`/`sine` filters):
+
+- Classification of those fixtures with the add-on's `format.classify()` and the real ffprobe
+  (6.1.1): `mkv-h264-ac3.mkv` → `remux` (video `h264` index 0, audio `ac3` index 1),
+  `mkv-h264-dts.mkv` → `refuse` naming `DTS`, `mkv-h264-ac3-ass.mkv` → `refuse` naming `ASS`.
+- Live cast, driven from Windows Python 3.12.4 with a Windows ffmpeg/ffprobe 9.1 (gyan.dev
+  essentials build) passed as the `ffmpeg` path, media server on `192.168.2.142`:
+  `diop: remuxing mkv-h264-ac3.mkv (video=h264, audio=ac3) to
+  C:\Users\mades\AppData\Local\Temp\diop-remux-mkij1739\mkv-h264-ac3.mp4`, then
+  `diop: remux finished in 0.2s` for the 20 s fixture.
+- States: `connecting -> launching -> loading -> buffering -> playing`; the empty `MEDIA_STATUS`
+  at +375 ms, the `IDLE` + `extendedStatus LOADING` `LOAD` reply at +452 ms (ignored as in issue
+  #19), `GET /<token>/mkv-h264-ac3.mp4 HTTP/1.1" 206` from `192.168.2.157` (debug log), `BUFFERING`
+  at +672 ms, `PLAYING` at +702 ms with `videoInfo {640x360, hdrType sdr}` and `media.duration
+  20` — exactly the 20 s source; `diop: timing load->playing=702ms currentTime>0=none`. The cast
+  played to the end: `IDLE`/`idleReason FINISHED` at +21031 ms, then teardown to `idle`.
+- Refusals on the same path: `mkv-h264-dts.mkv` fails with `cannot cast mkv-h264-dts.mkv: audio
+  codec DTS is not supported by the TV and diop does not transcode (...)` and
+  `mkv-h264-ac3-ass.mkv` with `cannot cast mkv-h264-ac3-ass.mkv: subtitle codec ASS is not
+  supported by the TV (only SRT and WebVTT text subtitles are)`; both end in state `failed`
+  without launching the receiver or creating a temp directory.
+- `diop-remux-*` temp directory: created for the remux (`%TEMP%\diop-remux-<random>\`), removed
+  on teardown — `%TEMP%\diop-remux-*` was empty before the cast and after the cast ended
+  (`FINISHED` at +21 s) and after `stop()`.
+
 ## Media server
 
 - `ThreadingHTTPServer` bound to `(lan_ip, 0)`; `lan_ip` is the `bind_host` setting when set,

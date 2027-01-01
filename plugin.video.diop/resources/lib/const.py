@@ -25,12 +25,15 @@ RECEIVER_STATUS_TIMEOUT = 10.0
 MEDIA_STATUS_TIMEOUT = 15.0
 STOP_TIMEOUT = 5.0
 RECEIVER_STOP_TIMEOUT = 3.0
-CAST_REQUEST_TIMEOUT = 60.0
+# /cast blocks while the file is remuxed and the LOAD is acknowledged.
+CAST_REQUEST_TIMEOUT = 600.0
 STOP_REQUEST_TIMEOUT = 10.0
+FFPROBE_TIMEOUT = 15.0
 
 # Settings defaults.
 DEFAULT_DEVICE_HOST = "192.168.2.157"
 DEFAULT_DEVICE_NAME = "Salle de séjour"
+DEFAULT_FFMPEG = "ffmpeg"
 
 # Extensions the Default Media Receiver documents, plus .mov (an MP4-family guess).
 MIME_TYPES = {
@@ -41,6 +44,8 @@ MIME_TYPES = {
     ".mov": "video/quicktime",
 }
 DEFAULT_CONTENT_TYPE = "application/octet-stream"
+# Every extension the add-on lists and classifies: what it can cast as-is, plus .mkv (remuxed).
+LIBRARY_EXTENSIONS = frozenset(MIME_TYPES) | {".mkv"}
 
 # Session states.
 STATE_IDLE = "idle"

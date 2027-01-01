@@ -1,3 +1,12 @@
+v0.2.0
+- Classify every file at cast time by container and ffprobe streams, stream-copy MKV video and
+  one playable audio track into a `faststart` MP4 with ffmpeg, and refuse the rest with a message
+  naming the codec that stops it (MPEG-2/VC-1 video, DTS-only audio, an MKV whose subtitles are
+  only PGS/VobSub/ASS).
+- List `.mkv` files in the add-on listing, add the `ffmpeg_path` setting (`ffprobe` is taken from
+  the same directory), and raise the `/cast` timeout to 600 s for the remux.
+- Cast a supported MP4/M4V/WebM/TS/MOV as-is; without ffprobe the extension is the only judge
+  (MKV is refused).
 v0.1.1
 - Keep the cast alive when the Google TV Streamer answers `LOAD` with an `IDLE` playerState while
   its `extendedStatus` is still `LOADING`: the session no longer tears down ~80 ms after the load,

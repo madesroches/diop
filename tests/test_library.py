@@ -36,10 +36,20 @@ class LibraryTest(unittest.TestCase):
         return path
 
     def test_extension_filter_and_sort(self):
-        for name in ("b.mp4", "A.MP4", "c.webm", "d.ts", "e.mov", "f.M4V", "z.txt", "y.mkv", "noext"):
+        for name in ("b.mp4", "A.MP4", "c.webm", "d.ts", "e.mov", "f.M4V", "z.txt", "y.mkv",
+                     "noext"):
             self.touch(name)
         self.assertEqual(library.list_videos(self.tmpdir),
-                         sorted(["b.mp4", "A.MP4", "c.webm", "d.ts", "e.mov", "f.M4V"]))
+                         sorted(["b.mp4", "A.MP4", "c.webm", "d.ts", "e.mov", "f.M4V", "y.mkv"]))
+
+    def test_mkv_is_listed_in_any_case(self):
+        for name in ("a.mkv", "b.MKV", "c.Mkv", "d.txt"):
+            self.touch(name)
+        listing = library.list_videos(self.tmpdir)
+        for name in ("a.mkv", "b.MKV", "c.Mkv"):
+            with self.subTest(name=name):
+                self.assertIn(name, listing)
+        self.assertEqual(listing, ["a.mkv", "b.MKV", "c.Mkv"])
 
     def test_directories_and_dotfiles_are_skipped(self):
         self.touch("video.mp4")
