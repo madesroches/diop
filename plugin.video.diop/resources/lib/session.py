@@ -383,16 +383,15 @@ class SessionManager:
         with self._cast_lock:
             with self._lock:
                 previous = self._active
-                self._active = None
+            session = CastSession(self.library_dir, self.device_host, bind_host=self.bind_host,
+                                  log=self._log_fn, client_factory=self._client_factory)
+            with self._lock:
+                self._active = session
             if previous is not None:
                 try:
                     previous.stop()
                 except Exception as error:
                     self._log_fn("diop: stopping the previous cast failed: %s" % error, "warning")
-            session = CastSession(self.library_dir, self.device_host, bind_host=self.bind_host,
-                                  log=self._log_fn, client_factory=self._client_factory)
-            with self._lock:
-                self._active = session
             try:
                 session.start(file_name)
             except Exception as error:

@@ -246,6 +246,42 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(manager.status(), {"state": const.STATE_IDLE, "file": None})
         self.assertTrue(self.clients[1].closed)
 
+    def test_stop_while_the_previous_session_is_stopping_aborts_the_new_cast(self):
+        self.write_file("second.mp4")
+        manager = SessionManager(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1",
+                                 log=self.log, client_factory=self.factory)
+        self.addCleanup(manager.stop)
+        self.assertEqual(manager.cast("first video.mp4"), {"ok": True})
+        first_client = self.clients[0]
+        entered = threading.Event()
+        gate = threading.Event()
+        original_request = first_client.request
+
+        def slow_request(destination_id, namespace, payload, timeout):
+            if namespace == const.NS_MEDIA and payload.get("type") == "STOP":
+                entered.set()
+                gate.wait(5.0)
+            return original_request(destination_id, namespace, payload, timeout)
+
+        first_client.request = slow_request
+        results = []
+
+        def run():
+            results.append(manager.cast("second.mp4"))
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.assertTrue(entered.wait(3.0))
+        self.assertEqual(manager.stop(), {"ok": True})
+        gate.set()
+        thread.join(5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0]["ok"])
+        self.assertIn("aborted", results[0]["error"])
+        self.assertEqual(len(self.clients), 1)
+        self.assertEqual(manager.status(), {"state": const.STATE_IDLE, "file": None})
+
     def test_load_error_raises_and_cleans_up(self):
         self.configure = lambda client: client.replies.__setitem__(
             (const.NS_MEDIA, "LOAD"), CastError("LOAD failed: INVALID_PARAMS"))
