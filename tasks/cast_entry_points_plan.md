@@ -91,14 +91,14 @@ The context menu and `Player.Open` hand diop arbitrary paths, and Kodi's JSON-RP
 2. no `"://"` in the path, else `ValueError("%s is not a local file path" % path)`;
 3. `os.path.isabs(path)`, else `ValueError("%s is not an absolute path" % path)`;
 4. `os.path.isfile(path)`, else `ValueError("%s is not a file" % path)`;
-5. `os.path.realpath(path)` inside `os.path.realpath(root)` for some root, compared with `os.path.normcase` + `os.path.commonpath` (a `ValueError` from `commonpath`, e.g. another Windows drive, is "not inside"), else `ValueError("%s is not inside the library directory or a Kodi video source" % path)`.
+5. `os.path.realpath(path)` inside `os.path.realpath(root)` for some root that is non-empty and absolute (an empty or non-absolute root is skipped), compared with `os.path.normcase` + `os.path.commonpath` (a `ValueError` from `commonpath`, e.g. another Windows drive, is "not inside"), else `ValueError("%s is not inside the library directory or a Kodi video source" % path)`.
 
 It returns the real path. `library.resolve_file(library_dir, name)` stays as-is for the listing's name → path step, so the listing still cannot produce a path by hand.
 
 ### Control API and session
 
 - `POST /cast` body: `{"path": str, "title": str|null, "start_time": number}`. `path` is required (400 `missing path`); `title` optional (null/absent → `None`); `start_time` optional (absent → `0.0`), must be an `int`/`float` (not `bool`) ≥ 0 else 400 `invalid start_time`. `control.cast_path(control_json_path, path, title=None, start_time=0.0)` replaces `cast_file`.
-- `SessionManager(..., roots=None)` and `SessionManager.cast(path, title=None, start_time=0.0)` forward both to the session; `CastSession(..., roots=None)` stores `self._roots = roots or (lambda: [library_dir])`.
+- `SessionManager(..., roots=None)` and `SessionManager.cast(path, title=None, start_time=0.0)` forward both to the session; `CastSession(..., roots=None)` stores `self._roots = roots or (lambda: [library_dir] if library_dir else [])`.
 - `CastSession.start(path, title=None, start_time=0.0)` validates with `library.resolve_path(self._roots(), path)`. A `ValueError` logs `diop: invalid path %r: %s` at `error`, sets state `failed` and raises `CastError("cannot cast %s: %s" % (os.path.basename(path) or path, error))` — the same shape as `format.py`'s refusals and before any receiver or media-server work. `self._file = os.path.basename(path)` so `status()` keeps answering a file name.
 - `_run_start(path, name, title, start_time)`: logs `diop: casting <name> to <host>` plus `, resuming at <s>s` when `start_time > 0`; `LOAD` keeps `media.metadata.title = title or name` and sends `"currentTime": start_time` instead of `0`.
 - `prepare(path, …)` is unchanged — it already speaks paths and uses `os.path.basename` in its messages.
@@ -129,14 +129,14 @@ It returns the real path. `library.resolve_file(library_dir, name)` stays as-is 
 
 1. `plugin.video.diop/resources/lib/const.py`: add `PLUGIN_URL`.
 2. `plugin.video.diop/resources/lib/library.py`: add `resolve_path(roots, path)` as specified; leave `resolve_file` alone.
-3. `plugin.video.diop/resources/lib/kodi.py`: add `import json`, then `_jsonrpc`, `video_sources`, `cast_roots`, `listitem_target`, `playing_target`, `stop_player`, `run_plugin`.
+3. `plugin.video.diop/resources/lib/kodi.py`: add `import json` and `import sys`, then `_jsonrpc`, `video_sources`, `cast_roots`, `listitem_target`, `playing_target`, `stop_player`, `run_plugin`.
 4. `plugin.video.diop/resources/lib/control.py` (add the `urllib.parse` import `cast_url` needs): `cast_url`, `cast_path` (replacing `cast_file`), the `/cast` body validation.
-5. `plugin.video.diop/resources/lib/session.py`: `roots` on `CastSession` and `SessionManager`, path-based `start`/`_run_start`/`cast`, `LOAD` `currentTime` and metadata title.
+5. `plugin.video.diop/resources/lib/session.py`: `roots` on `CastSession` (the default filters a blank `library_dir`) and `SessionManager`, path-based `start`/`_run_start`/`cast`, `LOAD` `currentTime` and metadata title.
 6. `plugin.video.diop/service.py`: pass `roots` to `SessionManager`.
-7. `plugin.video.diop/default.py`: listing URLs (the per-name `resolve_file` guarded, skipping and debug-logging a name that raises `ValueError`), `_cast`, `_cast_current`, `_finish`, dispatch, drop `_play`.
+7. `plugin.video.diop/default.py`: the `control` import changed to import the module (or `cast_url`/`cast_path` alongside `ControlError`/`stop_cast`) so there is no leftover `cast_file` import, listing URLs (the per-name `resolve_file` guarded, skipping and debug-logging a name that raises `ValueError`), `_cast`, `_cast_current`, `_finish`, dispatch, drop `_play`.
 8. `plugin.video.diop/context.py` (new) and the `kodi.context.item` extension in `plugin.video.diop/addon.xml`; bump `addon.xml` `version` to `0.3.0`, rewrite the `<description>`, add the `v0.3.0` section to `plugin.video.diop/changelog.txt`.
 9. `tools/cast_probe.py`: `--start-time`.
-10. Tests: `tests/test_library.py`, `tests/test_control.py`, `tests/test_session.py`, `tests/test_default.py` (new).
+10. Tests: `tests/test_library.py`, `tests/test_control.py`, `tests/test_session.py`, `tests/test_default.py` (new), `tests/test_kodi.py` (new), `tests/test_cast_probe.py`.
 11. Docs: `README.md`, `docs/design.md`, `docs/cast-notes.md`, `AGENTS.md`.
 12. Run `python3 -m unittest discover -s tests` and `python3 tools/build_repo.py --out dist`.
 
@@ -152,12 +152,11 @@ It returns the real path. `library.resolve_file(library_dir, name)` stays as-is 
 - `plugin.video.diop/service.py`
 - `plugin.video.diop/addon.xml`, `plugin.video.diop/changelog.txt`
 - `tools/cast_probe.py`
-- `tests/test_library.py`, `tests/test_control.py`, `tests/test_session.py`, `tests/test_default.py` (new)
+- `tests/test_library.py`, `tests/test_control.py`, `tests/test_session.py`, `tests/test_default.py` (new), `tests/test_kodi.py` (new), `tests/test_cast_probe.py`
 - `README.md`, `docs/design.md`, `docs/cast-notes.md`, `AGENTS.md`
 
 ## Trade-offs
 
-- **Context menu via a script that runs the plugin URL** rather than the item's `library` being the URL: Kodi resolves `library` inside the add-on, so a URL cannot be written there; the cost is one extra file, the gain is that the context item still goes through the single `plugin://` action.
 - **Allowlist roots from Kodi's video sources plus `library_dir`** rather than a new settings field: the context menu works on library movies with no configuration, and `library_dir` stays the only setting. The cost is that a library backed by `smb://`/`upnp://` paths is refused (the media server serves local files) and that `Files.GetSources` has to answer; when it fails, only `library_dir` remains.
 - **Path-based cast request** rather than names: library items are arbitrary nested paths. The cost is that the trust boundary widens from one flat directory to the roots list, which `library.resolve_path` enforces with the same realpath rule `resolve_file` uses.
 - **Offset in `LOAD` `currentTime` only, no `SEEK`**: it is the documented Cast field for a start position and the cheapest path; if the Streamer turns out to ignore it (Manual Verification step 1), the fix is one `SEEK` request after the `LOAD` reply.
@@ -174,18 +173,19 @@ It returns the real path. `library.resolve_file(library_dir, name)` stays as-is 
 ## Documentation
 
 - `README.md`: a "Triggers" section — the context-menu item, `Player.Open` with the `plugin://` URL (a `curl` example with the URL-encoded path), `mode=cast-current`, `mode=stop`, a `special://profile/keymaps/diop.xml` keymap example binding `<play>` in `<FullscreenVideo>` to `RunPlugin(plugin://plugin.video.diop/?mode=cast-current)`, and a Yatse custom command carrying the same JSON-RPC body. State that a cast path must be a local file inside `library_dir` or a Kodi video source (SMB/UPnP library paths are refused). Update Status and drop the context-menu bullet from Follow-up work. Add `--start-time` to the `tools/cast_probe.py` flag list in parentheses (`README.md:72-73`).
-- `docs/design.md`: Topology/Target — the single `plugin://` cast action, the context-menu item, `cast-current`, and the roots allowlist instead of "the proof of concept implements the listing only"; Playback — `LOAD` carries the resume offset.
+- `docs/design.md`: Topology/Target — the single `plugin://` cast action, the context-menu item, `cast-current`, and the roots allowlist instead of "the proof of concept implements the listing only"; Playback — `LOAD` carries the resume offset; Control — the proof of concept calls `setResolvedUrl(handle, False, ...)` only when Kodi supplied a real handle (`handle >= 0`).
 - `docs/cast-notes.md`: a "Resume offset (LOAD currentTime)" section with the `python tools/cast_probe.py <host> <file> --start-time 20` command, the observed `MEDIA_STATUS` `currentTime`, and the observed `Player.Open` plugin-URL behaviour, filled in from the live check; update the `LOAD` shape (`docs/cast-notes.md:39`) so `currentTime` is the resume offset rather than `0`.
-- `AGENTS.md`: layout (`context.py`; the new `library`/`kodi` helpers), add `--start-time` to the `tools/cast_probe.py` flag list (`AGENTS.md:29-30`), the dependency lines (`default.py` and `context.py` use `kodi`, `control`, `library`), the hard rule rewritten around `library.resolve_path()` as the only path → castable-file gate with the allowlisted roots, and `tests/test_default.py` in the test notes.
+- `AGENTS.md`: layout (`context.py`; the new `library`/`kodi` helpers), rename `cast_file` to `cast_path` in the layout line (`AGENTS.md:54`) and the loopback-control hard rule (`AGENTS.md:134`), add `--start-time` to the `tools/cast_probe.py` flag list (`AGENTS.md:29-30`), the dependency lines (`default.py` uses `kodi`, `control`, `library` and `context.py` uses `kodi` and `control`), the hard rule rewritten around `library.resolve_path()` as the only path → castable-file gate with the allowlisted roots, and `tests/test_default.py`/`tests/test_kodi.py` in the test notes.
 
 ## Testing Strategy
 
 Automated, from the repo root with `python3 -m unittest discover -s tests`:
 
-- `tests/test_library.py` — `resolve_path` via `subTest`: a file directly under `library_dir`; a nested file under a second root; a file equal in name to the root is refused (it is a directory); a relative path; a path with `smb://`, `plugin://`, `stack://`; a missing file; a symlink whose target is outside every root; a path inside a root that shares a name prefix but is a different directory (`/media/movies2/x.mp4` with root `/media/movies`); `roots=[]`; empty path.
+- `tests/test_library.py` — `resolve_path` via `subTest`: a file directly under `library_dir`; a nested file under a second root; a file equal in name to the root is refused (it is a directory); a relative path; a path with `smb://`, `plugin://`, `stack://`; a missing file; a symlink whose target is outside every root; a path inside a root that shares a name prefix but is a different directory (`/media/movies2/x.mp4` with root `/media/movies`); `roots=[]`; `roots=[""]`; empty path.
 - `tests/test_control.py` — `cast_url` percent-encoding and parameter order (`path` with spaces, commas, parentheses and `&` round-trips through `urlencode`; `title` and `start_time` appear only when given); `cast_path` reaches the manager with `(path, title, start_time)`; `/cast` with a missing path → 400 `missing path`; a non-string `path` → 400 `missing path`; a string `start_time`, a `bool` `start_time`, a negative `start_time` → 400 `invalid start_time`; `title` null accepted; `start_time` absent defaults to `0.0`; `FakeManager.cast` records the three arguments.
 - `tests/test_session.py` — update every `session.start("<name>")`/`manager.cast("<name>")` call to an absolute path inside the temp dir (add a `path(name)` helper); then add: `LOAD` payload carries `currentTime 0.0` and the metadata title is the file's basename by default, and carries a given `title`; `start(path, start_time=12.5)` sends `LOAD` with `currentTime 12.5` and no `SEEK`; a path outside the roots raises `CastError` starting `cannot cast <basename>: `, lands in state `failed`, logs `diop: invalid path`, and contacts no client; a `roots` callable returning a second directory allows a file there and is consulted on every `cast` (change the directory between two casts); `status()["file"]` is the basename of the path.
 - `tests/test_default.py` (new, fake `xbmc`/`xbmcaddon`/`xbmcgui`/`xbmcplugin`/`xbmcvfs` modules installed in `sys.modules` before importing `default`, and `kodi.notify`/`kodi.settings`/`kodi.control_json_path`/`kodi.playing_target`/`kodi.stop_player`/`kodi.run_plugin` replaced through a helper that restores them in `addCleanup`) — listing items use `mode=cast&path=…` with the resolved path and the Stop item stays `mode=stop`; `mode=cast&path=…&title=…&start_time=2.5` calls `control.cast_path` with `(path, title, 2.5)` and notifies `Casting … to Salle de séjour`; a `ControlError` is notified and nothing is resolved; `handle=-1` never calls `setResolvedUrl`; `mode=cast-current` with no playing item notifies `Nothing is playing`; `mode=cast-current` casts the playing path at its `start_time` and calls `stop_player` after success and not when the cast failed; an unparsable or negative `start_time` notifies and never calls `cast_path`; `mode=stop` still calls `stop_cast`.
+- `tests/test_kodi.py` (new, the same fake `xbmc` harness as `tests/test_default.py`) — `_jsonrpc` returning `None` on an `error` reply and on output that does not parse; `video_sources` dropping `smb://`, `upnp://`, `plugin://` and relative sources; `playing_target` → `None` with no active player, the `hours*3600 + minutes*60 + seconds + milliseconds/1000.0` conversion, and the title falling back to the label; `cast_roots` deduplicating and handling a blank `library_dir`; `listitem_target` → `None` when `sys.listitem` is absent.
 - `tests/test_cast_probe.py` — `--start-time 20` reaches `LOAD` as `currentTime 20` (or the `Probe` attribute is set; keep it to the one assertion the probe's structure allows).
 
 ## Manual Verification
