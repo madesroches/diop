@@ -117,14 +117,16 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
 # Prepared.temp_dir: the directory to delete on teardown, or None for a library file.
 ```
 
-- `ffprobe_executable(ffmpeg=DEFAULT_FFMPEG)` → `ffprobe` when `ffmpeg` has no directory, else
-  the same string up to and including its last `/` or `\` (the `library.py:53` convention) plus
-  `"ffprobe" + (".exe" if ffmpeg ends with .exe else "")` — `os.path.dirname` is not used, so a
-  Windows path gives the same answer on POSIX.
+- `ffprobe_executable(ffmpeg=DEFAULT_FFMPEG)` → given the path to the ffmpeg executable, `ffprobe`
+  when that path has no directory, else the same string up to and including its last `/` or `\`
+  (the `library.py:53` convention) plus `"ffprobe" + (".exe" if ffmpeg ends with .exe else "")`
+  — `os.path.dirname` is not used, so a Windows path gives the same answer on POSIX.
 - `probe_streams(path, ffmpeg=DEFAULT_FFMPEG, run=subprocess.run, timeout=const.FFPROBE_TIMEOUT)`
   → `json.loads` of
-  `[ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path]`.
-  `run` is injectable for tests. `FileNotFoundError` → `FormatError("ffprobe was not found
+  `[ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path]`,
+  run with `creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)` (0 on POSIX) so no console
+  window appears on Windows; `run` is injectable for tests and the fake `run` must accept that
+  kwarg. `FileNotFoundError` → `FormatError("ffprobe was not found
   (looked for %s); install ffmpeg or set its path in Diop settings")`, marked with
   `error.missing = True` so `classify` can tell that case apart; any other `OSError` (a directory,
   a non-executable file) → `FormatError("ffprobe could not be run at %s; install ffmpeg or set
@@ -152,10 +154,11 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   appears on Windows; the fake `popen` in tests must accept those kwargs. It polls `communicate` in
   `poll_interval` slices so `should_abort()` (the session's `_abort_event.is_set`) terminates
   ffmpeg, waits for it (killing it after a short timeout) and raises
-  `FormatError("cast aborted while remuxing <name>")`; `FileNotFoundError` from
-  `popen` → `FormatError` saying ffmpeg was not found and naming `ffmpeg` plus the settings
-  hint, any other `OSError` → the same `FormatError` saying it could not be run; a non-zero exit
-  → `FormatError("ffmpeg could not remux <name>: <last stderr line>")`. Logs at `info`
+  `FormatError("cast aborted while remuxing")`; `FileNotFoundError` from `popen` →
+  `FormatError("ffmpeg was not found; install ffmpeg or set its path in Diop settings")`, any
+  other `OSError` → `FormatError("ffmpeg could not be run at <path>; install ffmpeg or set its
+  path in Diop settings")`; a non-zero exit → `FormatError("<last stderr line>")`. None of these
+  messages carries the `cannot cast <name>: ` prefix — `prepare` adds it. Logs at `info`
   `diop: remuxing <name> (video=<codec>, audio=<codec|none>) to <destination>` and
   `diop: remux finished in <s>s`.
 - `prepare(path, ffmpeg=..., log=None, should_abort=None, probe=None, popen=None)` → `Prepared`,
@@ -163,11 +166,12 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
   `REMUX` → `tempfile.mkdtemp(prefix="diop-remux-")`, destination
   `<temp dir>/<source stem>.mp4` (so the media URL and logs keep the film's name), `remux(...)`,
   and the temp dir removed again if the remux raises, the `shutil.rmtree` inside a `try`/`except
-  Exception` that logs at `debug` like `_close_resources`'s; then
+  Exception` that logs at `debug` like `_close_resources`'s; a `FormatError` from the remux is
+  re-raised as `FormatError("cannot cast <name>: <remux's message>")`; then
   `Prepared(destination, "video/mp4", temp dir)`.
 
-`<name>` in every refusal and remux message is `os.path.basename(path)`, so a notification never
-carries the library directory.
+`<name>` in every refusal and in the prefix `prepare` adds to a remux failure is
+`os.path.basename(path)`, so a notification never carries the library directory.
 
 ### Session integration (`session.py`)
 
@@ -185,9 +189,10 @@ carries the library directory.
       raise CastError(str(error))
   with self._resource_lock:
       self._temp_dir = prepared.temp_dir
+  content_type = prepared.content_type
   lan_ip = media_server.resolve_lan_ip(self.bind_host, self.device_host)
   server = media_server.MediaServer(prepared.path, lan_ip,
-                                    content_type=prepared.content_type, log=self._log_fn)
+                                    content_type=content_type, log=self._log_fn)
   ```
 
   Everything after that is unchanged, so a refusal or remux failure goes through the existing
@@ -202,8 +207,8 @@ carries the library directory.
 
 ### Settings, timeout, listing
 
-- `resources/settings.xml`: `<setting id="ffmpeg_path" type="text" label="ffmpeg path (empty =
-  ffmpeg on PATH)" default="" />`.
+- `resources/settings.xml`: `<setting id="ffmpeg_path" type="text" label="path to the ffmpeg
+  executable (empty = ffmpeg on PATH)" default="" />`.
 - `kodi.settings()` returns `"ffmpeg_path": addon.getSetting("ffmpeg_path") or
   const.DEFAULT_FFMPEG`; `service.py` passes `ffmpeg=settings["ffmpeg_path"]` to `SessionManager`.
 - `const.CAST_REQUEST_TIMEOUT` 60 → 600 s: `/cast` now blocks until the remux has finished and the
@@ -231,7 +236,7 @@ carries the library directory.
 6. Tests: `tests/test_format.py` (new), `tests/test_session.py` additions,
    `tests/test_library.py` MKV expectation.
 7. Docs: `docs/design.md`, `docs/cast-notes.md`, `README.md`, `plugin.video.diop/addon.xml`
-   `<description>`, `AGENTS.md` layout/dependencies.
+   `<description>`, `AGENTS.md` layout/dependencies/errors.
 8. Version: `plugin.video.diop/addon.xml` `version` → `0.2.0` and a `v0.2.0` section at the top of
    `plugin.video.diop/changelog.txt`.
 9. Run `python3 -m unittest discover -s tests` and `python3 tools/build_repo.py --out dist` from
@@ -290,15 +295,16 @@ carries the library directory.
   and whether it matches the source, `GET ... 206` evidence) to be filled from the live check, and
   record the ffprobe/ffmpeg invocations the add-on uses.
 - `README.md`: Requirements/usage note that remuxing MKV needs ffmpeg (and ffprobe) on the library
-  machine, the `ffmpeg_path` setting, and that DTS-only and PGS-only files are refused with a
-  message; remove "remuxing MKV to MP4/MPEG-TS with ffmpeg" from Follow-up work; rewrite the
-  Status sentence at `README.md:9` ("No discovery, no remuxing, no player state yet.") to mention
-  MKV remuxing via ffmpeg and the refusals.
+  machine, the `ffmpeg_path` setting (the path to the `ffmpeg` executable), and that DTS-only and
+  PGS-only files are refused with a message; remove "remuxing MKV to MP4/MPEG-TS with ffmpeg"
+  from Follow-up work; rewrite the Status sentence at `README.md:9` ("No discovery, no remuxing,
+  no player state yet.") to mention MKV remuxing via ffmpeg and the refusals.
 - `plugin.video.diop/addon.xml`: rewrite the `<description>` at `:12` ("Proof of concept: no
   discovery, no remuxing, no player-state mirroring yet.") to mention MKV remuxing via ffmpeg and
   the refusals, and bump `version` to `0.2.0`; `plugin.video.diop/changelog.txt` `v0.2.0` entry.
 - `AGENTS.md` → Layout: add `resources/lib/format.py` (classification, `ffprobe`/`ffmpeg`
-  invocation, `FormatError`) and its place in the dependency list (`session.py` uses `format.py`).
+  invocation, `FormatError`) and its place in the dependency list (`session.py` uses `format.py`);
+  add `FormatError` to the exception classes listed in the Errors convention.
 
 ## Testing Strategy
 
@@ -325,11 +331,12 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
     file with ffprobe" otherwise.
   - `ffprobe_executable`: `"ffmpeg"` → `"ffprobe"`; `C:\tools\ffmpeg.exe` → `C:\tools\ffprobe.exe`;
     `/usr/bin/ffmpeg` → `/usr/bin/ffprobe`.
-  - `probe_streams` with a fake `run`: asserts the exact argv (including the ffprobe path and the
-    source path) and that the JSON on stdout is returned; a fake raising `FileNotFoundError` →
-    `FormatError` naming `ffprobe`; a fake raising `PermissionError` → `FormatError` naming
-    `ffprobe` and the settings hint; non-zero return code with stderr → `FormatError` carrying the
-    last stderr line; invalid JSON → `FormatError`; `TimeoutExpired` → `FormatError`.
+  - `probe_streams` with a fake `run` accepting the `creationflags` kwarg: asserts the exact argv
+    (including the ffprobe path and the source path), the `creationflags` kwarg, and that the JSON
+    on stdout is returned; a fake raising `FileNotFoundError` → `FormatError` naming `ffprobe`;
+    a fake raising `PermissionError` → `FormatError` naming `ffprobe` and the settings hint;
+    non-zero return code with stderr → `FormatError` carrying the last stderr line; invalid JSON
+    → `FormatError`; `TimeoutExpired` → `FormatError`.
   - `remux_command`: exact argv for H.264+AC-3 (no `-tag:v`), for HEVC (with `-tag:v hvc1`), for
     video-only (no second `-map`), and that `-movflags +faststart`, `-c copy`, `-sn`, `-dn` are
     present and `-y`/`-nostdin` precede `-i`.
@@ -338,13 +345,14 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
     naming `ffmpeg` and the setting; `popen` raising `PermissionError` → `FormatError` naming
     `ffmpeg` and the setting; a fake whose `communicate` raises `TimeoutExpired` while
     `should_abort` returns True → `terminate()` was called and `FormatError("cast aborted while
-    remuxing ...")` is raised.
+    remuxing")` is raised.
   - `prepare` with fake `probe`/`popen`: `play` returns `Prepared(path, content_type, None)` and
     runs nothing; `remux` creates a temp dir, passes a destination inside it named after the
     source stem, returns `Prepared(dest, "video/mp4", temp_dir)` and the destination is what got
     served; a `FormatError` from the remux leaves no temp dir behind (glob the system temp dir for
-    the prefix, or assert the path the fake `popen` saw no longer exists); a refusal raises
-    `FormatError` with the message and creates nothing.
+    the prefix, or assert the path the fake `popen` saw no longer exists) and is re-raised as
+    `FormatError("cannot cast <name>: ...")`; a refusal raises `FormatError` with the message and
+    creates nothing.
 - `tests/test_session.py` additions, injecting `prepare` into `CastSession`:
   - remux path: the fake `prepare` writes a remuxed temp dir/file and returns `Prepared(...)`; the
     test fetches the media URL from the running server and gets the prepared bytes (proving the
@@ -354,9 +362,9 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
     `start()` raises `CastError` with that message, state is `failed`, `FakeCastClient` was never
     constructed (no receiver contacted), the `diop: cast failed: ...` line is logged at `error`,
     and no media server was started (`FakeCastClient` list empty, no `diop: serving` log).
-  - abort during remux: `prepare` raising `FormatError("cast aborted while remuxing ...")` after
-    `session.stop()` set the abort event → state `idle`, nothing sent to a client, no temp dir
-    left.
+  - abort during remux: `prepare` raising `FormatError("cannot cast film.mkv: cast aborted while
+    remuxing")` after `session.stop()` set the abort event → state `idle`, nothing sent to a
+    client, no temp dir left.
   - the `make_session` helper (`tests/test_session.py:156`) and the two `SessionManager(...)`
     sites (`:346`, `:363`) gain a `play`-style passthrough fake `prepare` accepting `ffmpeg=`,
     `log=` and `should_abort=` (`SessionManager.cast` forwards only `bind_host`, `log` and
