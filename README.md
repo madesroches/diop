@@ -23,9 +23,9 @@ Install the repository once and let Kodi manage updates:
 1. Add the site as a file source once: Settings → File manager → Add source →
    `https://madesroches.github.io/diop/` (name it `diop`).
 2. Settings → Add-ons → Install from zip file → `diop` → `repository.diop-0.1.0.zip`. If the
-   source route is blocked, download
-   `https://madesroches.github.io/diop/repository.diop/repository.diop-0.1.0.zip` first and install
-   the downloaded file instead.
+   source route is blocked, download the zip from
+   `https://madesroches.github.io/diop/repository.diop/` first and install the downloaded file
+   instead.
 3. Settings → Add-ons → Install from repository → Diop repository → Video add-ons → Diop →
    Install.
 
@@ -61,8 +61,11 @@ install from the repository.
 
 1. Bump `version` in `plugin.video.diop/addon.xml` and add the matching `vX.Y.Z` entry at the top of
    `plugin.video.diop/changelog.txt` in a pull request.
-2. Merge the pull request to `main`.
-3. Tag the merge commit and push the tag:
+2. When `repository.diop/addon.xml`'s `version` changes, update the `repository.diop-X.Y.Z.zip`
+   filename in the install steps above to match: the build names the zip from that version and
+   clears `dist/`, so the old filename stops existing.
+3. Merge the pull request to `main`.
+4. Tag the merge commit and push the tag:
    `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
 The Release workflow checks the tag against `addon.xml` and the changelog, runs the tests, builds

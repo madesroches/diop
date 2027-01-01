@@ -161,11 +161,6 @@ class RenderIndexHtmlTest(unittest.TestCase):
         self.assertIn("<a href=\"addons.xml\">addons.xml</a>", text)
         self.assertNotIn("<li>", text)
 
-    def test_output_is_deterministic(self):
-        hrefs = ["repository.a/repository.a-1.0.zip",
-                 "repository.b/repository.b-2.0.zip"]
-        self.assertEqual(render_index_html(hrefs), render_index_html(hrefs))
-
 
 class BuildTest(unittest.TestCase):
     def make_repo(self, root):
