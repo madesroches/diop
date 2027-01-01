@@ -86,8 +86,9 @@ messages.
    `requestId` and timeout, emit/reply `RECEIVER_STATUS` naming `CC1AD845` by default, and allow a
    scripted `LAUNCH_ERROR`); add regression coverage for the launch contract, `LAUNCH_ERROR`
    reason reporting, and the new `info` logs; adapt existing launch/stop tests.
-5. `docs/cast-notes.md`: add the requestId requirement, the measured launch/GET_STATUS/STOP
-   timings, the `LAUNCH_STATUS` and `MULTIZONE_STATUS` messages, and the absence of an unsolicited
+5. `docs/cast-notes.md`: add the requestId requirement, the measured launch timings
+   (`LAUNCH_STATUS` ~13 ms, `RECEIVER_STATUS` ~2.63 s cold), the `LAUNCH_STATUS` and
+   `MULTIZONE_STATUS` messages, and the absence of an unsolicited
    `RECEIVER_STATUS` after `CONNECT` alone.
 6. Run `python3 -m unittest discover -s tests -v` from the repo root.
 
@@ -119,8 +120,8 @@ messages.
 ## Documentation
 
 - `docs/cast-notes.md`: receiver namespace section — `LAUNCH` must carry `requestId`; `LAUNCH_ERROR`
-  reason; `LAUNCH_STATUS` and `MULTIZONE_STATUS` messages; measured launch timings and `GET_STATUS`
-  / `STOP` latencies; no unsolicited `RECEIVER_STATUS` on `CONNECT` alone.
+  reason; `LAUNCH_STATUS` and `MULTIZONE_STATUS` messages; measured launch timings; no unsolicited
+  `RECEIVER_STATUS` on `CONNECT` alone.
 
 ## Testing Strategy
 
