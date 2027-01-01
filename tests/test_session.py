@@ -80,7 +80,7 @@ class FakeCastClient:
             raise CastError("timed out after %ss waiting for the %s reply" % (timeout, payload.get("type")))
         if isinstance(reply, Exception):
             raise reply
-        if reply is not None and reply.get("type") == "MEDIA_STATUS":
+        if reply is not None and reply.get("type") in ("MEDIA_STATUS", "RECEIVER_STATUS"):
             self.emit(reply)
         return reply
 
@@ -98,9 +98,7 @@ class FakeCastClient:
     def _launch_reply(self):
         """Answer LAUNCH like the Streamer: RECEIVER_STATUS, or a bare LAUNCH_STATUS."""
         if self.report_app_on_launch and self.app is not None:
-            reply = {"type": "RECEIVER_STATUS", "status": {"applications": [self.app]}}
-            self.emit(reply)
-            return reply
+            return {"type": "RECEIVER_STATUS", "status": {"applications": [self.app]}}
         return {"type": "LAUNCH_STATUS", "status": "PENDING"}
 
     def emit(self, payload):
@@ -302,6 +300,24 @@ class SessionTest(unittest.TestCase):
                      "status": {"applications": [{"appId": "OTHER"}]}})
         needle = "diop: RECEIVER_STATUS without %s" % const.DEFAULT_MEDIA_RECEIVER
         self.assertEqual(self.levels_of(needle), ["info"])
+
+    def test_empty_receiver_status_outside_teardown_is_logged_at_info(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        client.emit({"type": "RECEIVER_STATUS", "status": {"applications": []}})
+        needle = "diop: RECEIVER_STATUS without %s" % const.DEFAULT_MEDIA_RECEIVER
+        self.assertEqual(self.levels_of(needle), ["info"])
+
+    def test_receiver_stop_reply_is_not_logged_at_info(self):
+        session = self.make_session()
+        session.start("first video.mp4")
+        client = self.clients[0]
+        session.stop()
+        self.assertEqual(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")[0]["sessionId"],
+                         "session-1")
+        needle = "diop: RECEIVER_STATUS without %s" % const.DEFAULT_MEDIA_RECEIVER
+        self.assertEqual(self.levels_of(needle), ["debug"])
 
     def test_stop_sends_media_stop_then_receiver_stop_and_is_idempotent(self):
         session = self.make_session()

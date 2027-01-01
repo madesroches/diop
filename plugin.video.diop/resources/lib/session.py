@@ -292,8 +292,14 @@ class CastSession:
                           % (app.get("appId"), self._session_id, self._transport_id))
                 self._receiver_status_event.set()
                 return
-        self._log("diop: RECEIVER_STATUS without %s: %s"
-                  % (const.DEFAULT_MEDIA_RECEIVER, json.dumps(payload)), "info")
+        message = "diop: RECEIVER_STATUS without %s: %s" % (const.DEFAULT_MEDIA_RECEIVER,
+                                                           json.dumps(payload))
+        if not applications and self._teardown_started:
+            # A successful receiver STOP is answered by exactly this reply (no applications),
+            # so it is expected during teardown and not a missing-app failure.
+            self._log(message, "debug")
+            return
+        self._log(message, "info")
 
     def _handle_media_status(self, payload):
         elapsed = ""
