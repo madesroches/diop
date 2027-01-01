@@ -51,8 +51,8 @@ If `control.json` is missing or the connection is refused, the plugin notifies
 `mode=list` (default): read `library_dir`; if it is empty, missing or unreadable, notify "Set the
 library directory in Diop settings" and return an empty listing. Scan the directory
 non-recursively: regular files (no directories, no dotfiles) whose extension is in `.mp4 .m4v
-.webm .ts .mov` (case-insensitive), sorted by name. Add a first item "Stop casting"
-(`?mode=stop`), then one `isFolder=False` item per file (`?mode=play&file=<urlencoded name>`).
+.webm .ts .mov` (case-insensitive), sorted by name. Add a first `isFolder=False` item "Stop
+casting" (`?mode=stop`), then one `isFolder=False` item per file (`?mode=play&file=<urlencoded name>`).
 Finish with `xbmcplugin.endOfDirectory`.
 
 `mode=play`: reject a `file` that contains a path separator or does not resolve to a regular file
@@ -111,19 +111,19 @@ encoding/decoding is shared.
 
 Namespaces and JSON payloads:
 
-- `urn:x-cast:com.google.cast.tp.connection`: `CONNECT` and `CLOSE`. Initial `CONNECT` payload is
+- `urn:x-cast:com.google.cast.tp.connection`: `CONNECT`. Initial `CONNECT` payload is
   `{"type": "CONNECT", "origin": {}, "userAgent": "diop/0.1", "senderInfo": {"sdkType": 2,
   "version": "15.605.1", "browserVersion": "44.0.2403.130", "platform": 4, "connectionType": 1}}`;
   whether the Streamer accepts a bare `{"type": "CONNECT"}` is one of the cheap experiments.
 - `urn:x-cast:com.google.cast.tp.heartbeat`: `PING` every 5 s, `PONG` expected; 15 s without one
   counts as a dead connection.
 - `urn:x-cast:com.google.cast.receiver` (always to `receiver-0`): `LAUNCH {"appId": "CC1AD845"}`,
-  `STOP {"sessionId": ...}`, `GET_STATUS`; answers are `RECEIVER_STATUS` carrying `applications[]`
+  `STOP {"sessionId": ...}`; answers are `RECEIVER_STATUS` carrying `applications[]`
   with `appId`, `sessionId`, `transportId`.
 - `urn:x-cast:com.google.cast.media` (to the app's `transportId`):
   `LOAD {"requestId": N, "media": {"contentId": <LAN URL>, "contentType": <mime>, "streamType":
   "BUFFERED", "metadata": {"metadataType": 0, "title": <name>}}, "autoplay": true, "currentTime": 0}`,
-  `PLAY {"requestId": N, "mediaSessionId": M}`, `STOP {"requestId": N, "mediaSessionId": M}`.
+  `STOP {"requestId": N, "mediaSessionId": M}`.
   Answers and unsolicited updates are `MEDIA_STATUS {"status": [{"mediaSessionId", "playerState":
   "PLAYING|BUFFERING|PAUSED|IDLE", "idleReason": "...", "currentTime": ...}]}`.
 
@@ -170,7 +170,8 @@ socket). States:
 3. `CONNECT` to `transportId`, then `LOAD` the LAN URL; wait up to 15 s for a `MEDIA_STATUS`
    carrying `mediaSessionId`. Return once acknowledged; record `mediaSessionId`.
 4. Any failure in 2–3 raises `CastError` after tearing down (receiver `STOP` if a session id is
-   known, close server, close socket) and moves to `failed`.
+   known, close server, close socket) and moves to `failed`; an abort caused by `stop()` raises
+   the same `CastError` but leaves the state `idle`.
 
 Every `MEDIA_STATUS` is logged with the milliseconds elapsed since `LOAD` was sent, and the
 session records `t_load_sent`, `t_playing` (first status with `playerState: PLAYING`) and
@@ -205,9 +206,9 @@ happens on the control server's threads; every session exception is caught and l
 kills the service.
 
 `lib/control.py` holds both sides: the `ThreadingHTTPServer` on `127.0.0.1:0` with the endpoints in
-the table above, and the client helpers `cast_file(path, name)`, `stop_cast()`, `status()`, each
+the table above, and the client helpers `cast_file(path, name)` and `stop_cast()`, each
 taking the `control.json` path as a plain argument, that read that file and issue the request
-with `urllib.request` (timeouts: 60 s for `/cast`, 10 s for `/stop`, 5 s for `/status`).
+with `urllib.request` (timeouts: 60 s for `/cast`, 10 s for `/stop`).
 
 ### Settings (`resources/settings.xml`)
 
@@ -223,9 +224,13 @@ with `urllib.request` (timeouts: 60 s for `/cast`, 10 s for `/stop`, 5 s for `/s
 The only `lib` module importing `xbmc*` (settings, log, notification, addon-data path), so every
 other `lib` module imports with plain Python 3 and the tests run outside
 Kodi with fakes injected. Only `default.py` and `service.py` call it: they read the settings and
-the add-on-data path and pass the settings values (`library_dir`, `device_host`, `bind_host`) and
-the `control.json` path into `SessionManager`, `CastSession` and the control helpers as plain
-arguments. The entry-point scripts import `xbmcplugin`/`xbmcgui`/`xbmc` directly.
+the add-on-data path and pass the settings values (`library_dir`, `device_host`, `device_name`,
+`bind_host`) and the `control.json` path into `SessionManager`, `CastSession` and the control
+helpers as plain arguments. `default.py` is re-invoked per plugin call and reads `library_dir` and
+`device_name` on each invocation, while `service.py` keeps its startup values until a Kodi
+restart; after a settings change the listing can therefore show files from a new directory that
+the service still validates against the old one until restart. The entry-point scripts import
+`xbmcplugin`/`xbmcgui`/`xbmc` directly.
 
 ### Probe tool for the cheap experiments (`tools/cast_probe.py`)
 
@@ -308,8 +313,10 @@ docs/cast-notes.md
     fields, message shapes) and placeholder sections for the measurements and experiment answers
     to be filled during Manual Verification; update `README.md` Status with the add-on and how to
     install it (symlink `plugin.video.diop` into Kodi's add-ons directory, enable it, restart
-    Kodi); update `docs/design.md` where this PoC settles an open question (including removing the
-    Media server open question) or contradicts a note.
+    Kodi), qualify the "What it is" Yatse sentence so the README does not claim player-state
+    mirroring as delivered, and list the stub stream, player-state mirroring, context-menu entry
+    point and transport controls as follow-up work; update `docs/design.md` where this PoC settles
+    an open question (including removing the Media server open question) or contradicts a note.
 
 ## Files to Modify
 
@@ -344,7 +351,9 @@ docs/cast-notes.md
 
 - `docs/cast-notes.md` (new): namespaces, envelope fields, `CONNECT`/`LAUNCH`/`LOAD`/`MEDIA_STATUS`
   shapes, observed `MEDIA_STATUS` payloads, latencies, MKV/HEVC answer, envelope-field answer.
-- `README.md`: Status — PoC add-on exists; how to install and configure it.
+- `README.md`: Status — PoC add-on exists; how to install and configure it. Qualify the "What it
+  is" Yatse sentence so it does not claim player-state mirroring, and list the stub stream,
+  player-state mirroring, context-menu entry point and transport controls as follow-up work.
 - `docs/design.md`: resolve the MKV/HEVC open question with the experiment's answer; remove the
   Media server open question (the add-on's own HTTP server is what this PoC builds); note the
   service+plugin split under Topology/Target and toolchain if the implementation settles it there.
@@ -408,3 +417,27 @@ Not automated (needs the real Streamer and the LAN), see Manual Verification.
 7. **Envelope-fields experiment.** Repeat a probe cast with `--connect-payload bare` and with
    `--envelope minimal`; record which variants the Streamer accepts into `docs/cast-notes.md`.
    Not automated: same receiver dependency.
+
+## Open Questions
+
+- **Logging sink for the `lib` modules** (Kodi helpers / Session / Cast v2 client / Media HTTP
+  server): `session.py`, `media_server.py` and `cast.py` must log (`diop:` timing lines,
+  `MEDIA_STATUS`, failures) but may not import `kodi`/`xbmc`. Whether to pass a `log` callable as a
+  plain argument alongside the settings (service supplies `kodi.log`, the probe prints, tests
+  capture), or to use a stdlib logger with a handler installed by the service?
+- **`CastClient` callback registration** (Cast v2 client): the status and disconnect callbacks are
+  referenced but the constructor is `CastClient(host, port=8009, envelope="full")` with no
+  callback parameters and no named attributes. Whether to add constructor keywords or documented
+  attributes?
+- **`CastClient` test seams for `test_cast.py`** (Cast v2 client / Testing Strategy): whether to
+  give `connect()` an optional pre-connected transport/socket (TLS wrap skipped when supplied)
+  for a fake transport, and to move the 5 s heartbeat interval and 15 s timeout into `const.py`
+  defaults read by the heartbeat thread so the test patches those constants instead of the clock?
+- **`CastSession` client injection for `test_session.py`** (Session / Testing Strategy): whether to
+  add an optional client/factory argument (defaulting to `CastClient`) so the fake cast client can
+  be injected?
+- **Probe tool seam** (Probe tool / Session): `CastSession.start(file_name)` validates the file
+  against `library_dir` and derives MIME from the extension, while `tools/cast_probe.py` casts an
+  arbitrary path with `--content-type`, `--connect-payload bare` and `--envelope minimal`. Whether
+  to give `CastSession` options the probe passes (path/MIME/connect-payload override) or state
+  explicitly that the probe runs its own session steps?
