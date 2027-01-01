@@ -27,7 +27,8 @@ def log(message, level="info"):
 class Probe:
     """Runs its own session steps over CastClient and MediaServer."""
 
-    def __init__(self, host, path, content_type=None, connect_payload="full", envelope="full"):
+    def __init__(self, host, path, content_type=None, connect_payload="full", envelope="full",
+                 start_time=0.0):
         self.host = host
         self.path = path
         self.name = os.path.basename(path)
@@ -35,6 +36,7 @@ class Probe:
         self.connect_payload = dict(const.BARE_CONNECT_PAYLOAD if connect_payload == "bare"
                                     else const.CONNECT_PAYLOAD)
         self.envelope = envelope
+        self.start_time = start_time
         self.transport_id = None
         self.session_id = None
         self.media_session_id = None
@@ -143,7 +145,7 @@ class Probe:
                 "metadata": {"metadataType": 0, "title": self.name},
             },
             "autoplay": True,
-            "currentTime": 0,
+            "currentTime": self.start_time,
         }, const.MEDIA_STATUS_TIMEOUT)
         log("LOAD acknowledged: %s" % json.dumps(reply))
         log("playing; press Ctrl-C to stop")
@@ -192,9 +194,12 @@ def main(argv=None):
                         help="CONNECT payload: full senderInfo or bare type only")
     parser.add_argument("--envelope", choices=("full", "minimal"), default="full",
                         help="CastMessage envelope: minimal omits protocol_version and payload_type")
+    parser.add_argument("--start-time", type=float, default=0.0, metavar="SECONDS",
+                        help="send LOAD currentTime at this offset, to measure resuming mid-file")
     args = parser.parse_args(argv)
     probe = Probe(args.host, args.file, content_type=args.content_type,
-                  connect_payload=args.connect_payload, envelope=args.envelope)
+                  connect_payload=args.connect_payload, envelope=args.envelope,
+                  start_time=args.start_time)
     try:
         probe.run()
     except CastError as error:

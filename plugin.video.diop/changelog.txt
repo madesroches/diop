@@ -1,3 +1,11 @@
+v0.3.0
+- One cast action, `plugin://plugin.video.diop/?mode=cast&path=...`, reachable from the add-on
+  listing, a "Play on the living-room TV" video context-menu item (`context.py`), a keymap / Yatse
+  custom command / JSON-RPC `Player.Open`; `mode=cast-current` casts what Kodi is playing at its
+  position and then stops Kodi's player.
+- Cast paths are accepted only inside `library_dir` or a local Kodi video source
+  (`library.resolve_path`); `/cast` takes `path`, `title` and `start_time`, and `LOAD` carries the
+  resume offset in `currentTime`.
 v0.2.0
 - Classify every file at cast time by container and ffprobe streams, stream-copy MKV video and
   one playable audio track into a `faststart` MP4 with ffmpeg, and refuse the rest with a message

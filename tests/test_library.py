@@ -102,6 +102,71 @@ class LibraryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             library.resolve_file(self.tmpdir, "link.mp4")
 
+    def test_resolve_path_accepts_a_file_under_a_root(self):
+        path = self.touch("first video.mp4")
+        self.assertEqual(library.resolve_path([self.tmpdir], path), os.path.realpath(path))
+
+    def test_resolve_path_accepts_a_nested_file_under_a_second_root(self):
+        second = tempfile.mkdtemp(prefix="diop-source-")
+        self.addCleanup(shutil.rmtree, second, True)
+        nested = os.path.join(second, "movies", "Film (2020)", "film.mkv")
+        os.makedirs(os.path.dirname(nested))
+        with open(nested, "wb") as handle:
+            handle.write(b"0")
+        self.assertEqual(library.resolve_path([self.tmpdir, second], nested), os.path.realpath(nested))
+
+    def test_resolve_path_rejects_a_path_it_cannot_cast(self):
+        path = self.touch("first video.mp4")
+        os.makedirs(os.path.join(self.tmpdir, "folder"))
+        cases = (
+            ("a directory named like a file", os.path.join(self.tmpdir, "folder")),
+            ("a relative path", "first video.mp4"),
+            ("an smb:// path", "smb://host/share/first video.mp4"),
+            ("a plugin:// path", "plugin://plugin.video.diop/?mode=cast&path=" + path),
+            ("a stack:// path", "stack://" + path + " , " + path),
+            ("a missing file", os.path.join(self.tmpdir, "absent.mp4")),
+            ("an empty path", ""),
+            ("no path", None),
+        )
+        for label, candidate in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    library.resolve_path([self.tmpdir], candidate)
+
+    def test_resolve_path_rejects_a_symlink_leaving_every_root(self):
+        outside = tempfile.mkdtemp(prefix="diop-outside-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        target = os.path.join(outside, "video.mp4")
+        with open(target, "wb") as handle:
+            handle.write(b"0123")
+        link = os.path.join(self.tmpdir, "link.mp4")
+        os.symlink(target, link)
+        self.assertEqual(library.resolve_path([self.tmpdir, outside], link), os.path.realpath(target))
+        with self.assertRaises(ValueError):
+            library.resolve_path([self.tmpdir], link)
+
+    def test_resolve_path_rejects_a_root_that_is_only_a_name_prefix(self):
+        base = tempfile.mkdtemp(prefix="diop-prefix-")
+        self.addCleanup(shutil.rmtree, base, True)
+        root = os.path.join(base, "movies")
+        other = os.path.join(base, "movies2")
+        os.mkdir(root)
+        os.mkdir(other)
+        path = os.path.join(other, "x.mp4")
+        with open(path, "wb") as handle:
+            handle.write(b"0")
+        with self.assertRaises(ValueError):
+            library.resolve_path([root], path)
+
+    def test_resolve_path_rejects_a_file_when_no_usable_root_is_given(self):
+        path = self.touch("first video.mp4")
+        for roots in ([], None, [""], ["relative"], [None]):
+            with self.subTest(roots=roots):
+                with self.assertRaises(ValueError) as context:
+                    library.resolve_path(roots, path)
+                self.assertIn("is not inside the library directory or a Kodi video source",
+                              str(context.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

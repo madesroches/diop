@@ -4,12 +4,15 @@ Cast video from Kodi to a Google TV Streamer over the local network, with no ser
 
 ## Status
 
-Pre-alpha. A proof-of-concept add-on, `plugin.video.diop`, lists the video files of one directory
-and casts the chosen file to the Google TV Streamer's built-in Default Media Receiver over the
-home LAN. MP4-family (MP4/M4V/MOV), WebM and MP2T files are cast as-is, MKV files are remuxed to
-MP4 with ffmpeg on the library machine, and files the receiver cannot play (DTS-only audio, an
-MKV whose subtitles are only PGS/VobSub/ASS, other video codecs) are refused with a message
-naming the codec. No discovery, no player state yet.
+Pre-alpha. A proof-of-concept add-on, `plugin.video.diop`, casts one video file to the Google TV
+Streamer's built-in Default Media Receiver over the home LAN: from the add-on's listing of one
+directory, from a "Play on the living-room TV" context-menu item on any video file, or through the
+add-on's one cast URL (`plugin://plugin.video.diop/?mode=cast&path=…`), which a keymap, Yatse or
+JSON-RPC `Player.Open` can drive; `mode=cast-current` casts what Kodi is playing at its position.
+MP4-family (MP4/M4V/MOV), WebM and MP2T files are cast as-is, MKV files are remuxed to MP4 with
+ffmpeg on the library machine, and files the receiver cannot play (DTS-only audio, an MKV whose
+subtitles are only PGS/VobSub/ASS, other video codecs) are refused with a message naming the codec.
+No discovery, no player state yet.
 The design lives in [docs/design.md](docs/design.md); the Cast protocol facts and the open
 experiments are in [docs/cast-notes.md](docs/cast-notes.md).
 
@@ -63,14 +66,51 @@ install from the repository.
 4. Open Video add-ons → Diop, pick a file. "Stop casting" is the first item of the listing.
 
 MP4, M4V, WebM, TS and MOV files are cast as-is; an MKV is stream-copied into a `faststart` MP4
-(no re-encode, subtitles dropped) before the TV is told to play it, so the play action blocks
+(no re-encode, subtitles dropped) before the TV is told to play it, so the cast action blocks
 for the length of the copy and shows the "Casting …" notification only afterwards. A file the
 TV cannot play — MPEG-2/VC-1 video, DTS-only or TrueHD audio, an MKV whose subtitles are only
 PGS/VobSub/ASS — is refused with a notification naming the file and the codec; audio and
 subtitles are never transcoded.
 
 `python3 tools/cast_probe.py <host> <file>` casts one file without Kodi, for debugging the receiver
-(`--content-type`, `--connect-payload full|bare`, `--envelope full|minimal`).
+(`--content-type`, `--connect-payload full|bare`, `--envelope full|minimal`, `--start-time SECONDS`).
+
+## Triggers
+
+One cast action — `plugin://plugin.video.diop/?mode=cast&path=<path>` (`path` is the absolute local
+file path, plus an optional `title` and `start_time` in seconds) — is the seam every caller uses:
+
+- **The add-on's listing** sends that URL for each item's resolved path; "Stop casting" stays
+  `?mode=stop`.
+- **The context menu** shows "Play on the living-room TV" on video file items: `context.py` reads
+  the selected item's path and title and runs the same plugin URL through `RunPlugin`.
+- **A keymap, a Yatse custom command or JSON-RPC `Player.Open`** passes the URL itself.
+
+`mode=cast-current` casts what Kodi is playing at its position and then stops Kodi's player, so
+"start it on Kodi, then flip it to the TV" needs one command; `mode=stop` stops the active cast.
+
+A cast path must be a local file inside `library_dir` or one of Kodi's local video sources: an SMB,
+UPnP or add-on source path is refused, because the TV fetches the file from this machine over LAN
+HTTP.
+
+`Player.Open` through Kodi's web server (Settings → Services → Control → Allow remote control via
+HTTP), with the path percent-encoded:
+
+    curl -s -X POST http://127.0.0.1:8080/jsonrpc -H 'Content-Type: application/json' \
+      -d '{"jsonrpc":"2.0","method":"Player.Open","params":{"item":{"file":"plugin://plugin.video.diop/?mode=cast&path=%2Fmedia%2Fmovies%2FFilm%20(2020)%2Ffilm.mp4"}},"id":1}'
+
+The same JSON-RPC body is an iOS/Android Yatse custom command (method `Player.Open`, the plugin URL
+as the item's `file`).
+
+A keymap — `special://profile/keymaps/diop.xml` — that flips the playing item to the TV on `play`:
+
+```xml
+<keymap>
+    <FullscreenVideo>
+        <play>RunPlugin(plugin://plugin.video.diop/?mode=cast-current)</play>
+    </FullscreenVideo>
+</keymap>
+```
 
 ## Releasing
 
@@ -99,7 +139,6 @@ casts and returns to the listing, with no Kodi player and therefore no player st
 
 - Silent, seekable stub stream in Kodi, so a remote (Yatse) sees a player and the scrubber works.
 - Player-state mirroring: Kodi play/pause/seek/stop to the Cast session, and Cast-side changes back.
-- Context-menu entry point ("Play on the living-room TV") on library videos.
 - Transport controls (play/pause/seek) in the add-on's own listing.
 - Discovery of the device (mDNS), subtitles, more than one TV.
 

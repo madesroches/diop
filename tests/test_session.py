@@ -141,6 +141,10 @@ class SessionTest(unittest.TestCase):
             handle.write(content)
         return path
 
+    def path(self, name):
+        """The absolute path of a file inside the temp library directory."""
+        return os.path.join(self.tmpdir, name)
+
     def log(self, message, level="info"):
         self.logs.append(message)
         self.log_levels.append(level)
@@ -203,7 +207,7 @@ class SessionTest(unittest.TestCase):
 
     def test_start_to_idle_closes_server_and_sends_receiver_stop(self):
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         port = self.port_from_logs()
         self.assertEqual(session.status(), {"state": const.STATE_BUFFERING, "file": "first video.mp4"})
@@ -215,7 +219,7 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(load["media"]["streamType"], "BUFFERED")
         self.assertEqual(load["media"]["metadata"], {"metadataType": 0, "title": "first video.mp4"})
         self.assertTrue(load["autoplay"])
-        self.assertEqual(load["currentTime"], 0)
+        self.assertEqual(load["currentTime"], 0.0)
 
         client.emit({"type": "MEDIA_STATUS",
                      "status": [{"mediaSessionId": 99, "playerState": "PLAYING", "currentTime": 0}]})
@@ -235,7 +239,7 @@ class SessionTest(unittest.TestCase):
 
     def test_load_carries_the_token_url(self):
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         load = client.payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]
         match = re.match(r"^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/first%20video\.mp4$",
@@ -245,7 +249,7 @@ class SessionTest(unittest.TestCase):
 
     def test_launch_goes_through_request_with_a_request_id(self):
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         launches = [item for item in client.requests
                     if item[1] == const.NS_RECEIVER and item[2].get("type") == "LAUNCH"]
@@ -271,7 +275,7 @@ class SessionTest(unittest.TestCase):
         results = []
 
         def run():
-            results.append(session.start("first video.mp4"))
+            results.append(session.start(self.path("first video.mp4")))
 
         thread = threading.Thread(target=run)
         thread.start()
@@ -291,7 +295,7 @@ class SessionTest(unittest.TestCase):
         session = self.make_session()
         started = time.monotonic()
         with self.assertRaises(CastError) as context:
-            session.start("first video.mp4")
+            session.start(self.path("first video.mp4"))
         elapsed = time.monotonic() - started
         self.assertEqual(str(context.exception), "LAUNCH failed: CANCELLED")
         self.assertLess(elapsed, 3.0)
@@ -308,13 +312,13 @@ class SessionTest(unittest.TestCase):
             (const.NS_RECEIVER, "LAUNCH"), {"type": "LAUNCH_ERROR"})
         session = self.make_session()
         with self.assertRaises(CastError) as context:
-            session.start("first video.mp4")
+            session.start(self.path("first video.mp4"))
         self.assertEqual(str(context.exception), "LAUNCH failed: unknown error")
         self.assertEqual(session.status()["state"], const.STATE_FAILED)
 
     def test_receiver_status_without_the_app_is_logged_at_info(self):
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         client.emit({"type": "RECEIVER_STATUS",
                      "status": {"applications": [{"appId": "OTHER"}]}})
@@ -323,7 +327,7 @@ class SessionTest(unittest.TestCase):
 
     def test_empty_receiver_status_outside_teardown_is_logged_at_info(self):
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         client.emit({"type": "RECEIVER_STATUS", "status": {"applications": []}})
         needle = "diop: RECEIVER_STATUS without %s" % const.DEFAULT_MEDIA_RECEIVER
@@ -331,7 +335,7 @@ class SessionTest(unittest.TestCase):
 
     def test_receiver_stop_reply_is_not_logged_at_info(self):
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         session.stop()
         self.assertEqual(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")[0]["sessionId"],
@@ -341,7 +345,7 @@ class SessionTest(unittest.TestCase):
 
     def test_stop_sends_media_stop_then_receiver_stop_and_is_idempotent(self):
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         port = self.port_from_logs()
         session.stop()
@@ -367,10 +371,10 @@ class SessionTest(unittest.TestCase):
                                  log=self.log, client_factory=self.factory,
                                  prepare=self.play_prepare)
         self.addCleanup(manager.stop)
-        self.assertEqual(manager.cast("first video.mp4"), {"ok": True})
+        self.assertEqual(manager.cast(self.path("first video.mp4")), {"ok": True})
         first_client = self.clients[0]
         self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING, "file": "first video.mp4"})
-        self.assertEqual(manager.cast("second.mp4"), {"ok": True})
+        self.assertEqual(manager.cast(self.path("second.mp4")), {"ok": True})
         self.assertTrue(first_client.closed)
         self.assertEqual(len(first_client.payloads(namespace=const.NS_RECEIVER, kind="STOP")), 1)
         self.assertEqual(len(self.clients), 2)
@@ -390,7 +394,7 @@ class SessionTest(unittest.TestCase):
                                  log=self.log, client_factory=self.factory,
                                  ffmpeg="/custom/ffmpeg", prepare=prepare)
         self.addCleanup(manager.stop)
-        self.assertEqual(manager.cast("first video.mp4"), {"ok": True})
+        self.assertEqual(manager.cast(self.path("first video.mp4")), {"ok": True})
         self.assertEqual(seen, ["/custom/ffmpeg"])
 
     def test_stop_while_the_previous_session_is_stopping_aborts_the_new_cast(self):
@@ -399,7 +403,7 @@ class SessionTest(unittest.TestCase):
                                  log=self.log, client_factory=self.factory,
                                  prepare=self.play_prepare)
         self.addCleanup(manager.stop)
-        self.assertEqual(manager.cast("first video.mp4"), {"ok": True})
+        self.assertEqual(manager.cast(self.path("first video.mp4")), {"ok": True})
         first_client = self.clients[0]
         entered = threading.Event()
         gate = threading.Event()
@@ -415,7 +419,7 @@ class SessionTest(unittest.TestCase):
         results = []
 
         def run():
-            results.append(manager.cast("second.mp4"))
+            results.append(manager.cast(self.path("second.mp4")))
 
         thread = threading.Thread(target=run)
         thread.start()
@@ -435,7 +439,7 @@ class SessionTest(unittest.TestCase):
             (const.NS_MEDIA, "LOAD"), CastError("LOAD failed: INVALID_PARAMS"))
         session = self.make_session()
         with self.assertRaises(CastError):
-            session.start("first video.mp4")
+            session.start(self.path("first video.mp4"))
         self.assertEqual(session.status()["state"], const.STATE_FAILED)
         client = self.clients[0]
         self.assertTrue(client.closed)
@@ -448,7 +452,7 @@ class SessionTest(unittest.TestCase):
         self.configure = lambda client: client.replies.__setitem__((const.NS_MEDIA, "LOAD"), "silent")
         session = self.make_session()
         with self.assertRaises(CastError):
-            session.start("first video.mp4")
+            session.start(self.path("first video.mp4"))
         self.assertEqual(session.status()["state"], const.STATE_FAILED)
         client = self.clients[0]
         self.assertTrue(client.closed)
@@ -461,7 +465,7 @@ class SessionTest(unittest.TestCase):
         self.configure = lambda client: setattr(client, "connect_error", CastError("could not connect"))
         session = self.make_session()
         with self.assertRaises(CastError):
-            session.start("first video.mp4")
+            session.start(self.path("first video.mp4"))
         self.assertEqual(session.status()["state"], const.STATE_FAILED)
         self.assertTrue(self.clients[0].closed)
         self.assert_port_closed(self.port_from_logs())
@@ -469,7 +473,7 @@ class SessionTest(unittest.TestCase):
 
     def test_heartbeat_disconnect_cleans_up_and_moves_to_failed(self):
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         port = self.port_from_logs()
         client.disconnect("heartbeat timeout")
@@ -481,7 +485,7 @@ class SessionTest(unittest.TestCase):
 
     def test_status_reflects_each_state(self):
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         self.assertEqual(self.state_log(), [const.STATE_CONNECTING, const.STATE_LAUNCHING,
                                            const.STATE_LOADING, const.STATE_BUFFERING])
@@ -500,7 +504,7 @@ class SessionTest(unittest.TestCase):
 
         def run():
             try:
-                session.start("first video.mp4")
+                session.start(self.path("first video.mp4"))
             except Exception as error:
                 errors.append(error)
 
@@ -526,7 +530,7 @@ class SessionTest(unittest.TestCase):
             {"type": "MEDIA_STATUS",
              "status": [{"mediaSessionId": 99, "playerState": "PLAYING", "currentTime": 0}]})
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         self.assertEqual(self.timing_lines(), [])
         client.emit({"type": "MEDIA_STATUS",
@@ -545,7 +549,7 @@ class SessionTest(unittest.TestCase):
             {"type": "MEDIA_STATUS",
              "status": [{"mediaSessionId": 99, "playerState": "PLAYING", "currentTime": 0}]})
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         self.assertEqual(self.timing_lines(), [])
         client.emit({"type": "MEDIA_STATUS",
@@ -561,7 +565,7 @@ class SessionTest(unittest.TestCase):
                                                      "mediaSessionId": 1}}]}
         self.configure = lambda client: client.replies.__setitem__((const.NS_MEDIA, "LOAD"), load_reply)
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         port = self.port_from_logs()
         self.assertEqual(session.status(), {"state": const.STATE_LOADING, "file": "first video.mp4"})
@@ -587,7 +591,7 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(len(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")), 1)
 
         second = self.make_session()
-        second.start("first video.mp4")
+        second.start(self.path("first video.mp4"))
         second_client = self.clients[1]
         self.assertFalse(second._idle_event.is_set())
         second.stop()
@@ -599,7 +603,7 @@ class SessionTest(unittest.TestCase):
 
     def test_idle_with_extended_playing_moves_to_playing_and_records_progress(self):
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         client.emit({"type": "MEDIA_STATUS",
                      "status": [{"mediaSessionId": 99, "playerState": "IDLE", "currentTime": 2.0,
@@ -613,7 +617,7 @@ class SessionTest(unittest.TestCase):
 
     def test_idle_with_extended_idle_still_tears_down(self):
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         client.emit({"type": "MEDIA_STATUS",
                      "status": [{"mediaSessionId": 99, "playerState": "IDLE",
@@ -626,7 +630,7 @@ class SessionTest(unittest.TestCase):
 
     def test_idle_reason_wins_over_a_stale_extended_playing(self):
         session = self.make_session()
-        session.start("first video.mp4")
+        session.start(self.path("first video.mp4"))
         client = self.clients[0]
         client.emit({"type": "MEDIA_STATUS",
                      "status": [{"mediaSessionId": 99, "playerState": "IDLE",
@@ -640,16 +644,84 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(self.levels_of("ignoring media IDLE"), [])
         self.assertTrue(any("idle reason=FINISHED" in line for line in self.logs))
 
-    def test_invalid_file_names_are_rejected_before_any_connection(self):
+    def test_invalid_paths_are_rejected_before_any_connection(self):
         session = self.make_session()
-        for name in ("../first video.mp4", "absent.mp4", "sub/../first video.mp4", "", "folder",
-                     ".hidden.mp4"):
-            with self.subTest(name=name):
+        os.makedirs(self.path("folder"))
+        for path in ("../first video.mp4", self.path("absent.mp4"), "sub/../first video.mp4",
+                     "", self.path("folder"), ".hidden.mp4",
+                     "smb://host/share/first video.mp4"):
+            with self.subTest(path=path):
                 with self.assertRaises(CastError):
-                    session.start(name)
+                    session.start(path)
         self.assertEqual(session.status(), {"state": const.STATE_FAILED, "file": None})
         self.assertEqual(self.clients, [])
         self.assertEqual(self.logs.count("diop: state idle -> failed"), 1)
+        self.assertEqual(self.levels_of("diop: invalid path"), ["error"] * 7)
+
+    def test_a_path_outside_the_roots_names_the_file_when_it_refuses(self):
+        outside = tempfile.mkdtemp(prefix="diop-outside-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        path = os.path.join(outside, "first video.mp4")
+        with open(path, "wb") as handle:
+            handle.write(b"0" * 16)
+        session = self.make_session()
+        with self.assertRaises(CastError) as context:
+            session.start(path)
+        self.assertEqual(str(context.exception),
+                         "cannot cast first video.mp4: %s is not inside the library directory or "
+                         "a Kodi video source" % path)
+        self.assertEqual(session.status(), {"state": const.STATE_FAILED, "file": None})
+        self.assertEqual(self.levels_of("diop: invalid path"), ["error"])
+        self.assertEqual(self.clients, [])
+
+    def test_load_metadata_title_defaults_to_the_file_name(self):
+        session = self.make_session()
+        session.start(self.path("first video.mp4"))
+        load = self.clients[0].payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]
+        self.assertEqual(load["media"]["metadata"], {"metadataType": 0,
+                                                      "title": "first video.mp4"})
+        self.assertEqual(load["currentTime"], 0.0)
+
+    def test_load_carries_the_given_title(self):
+        session = self.make_session()
+        session.start(self.path("first video.mp4"), title="A Film")
+        load = self.clients[0].payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]
+        self.assertEqual(load["media"]["metadata"], {"metadataType": 0, "title": "A Film"})
+        self.assertEqual(session.status()["file"], "first video.mp4")
+
+    def test_start_time_rides_in_load_current_time_without_a_seek(self):
+        session = self.make_session()
+        session.start(self.path("first video.mp4"), start_time=12.5)
+        client = self.clients[0]
+        load = client.payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]
+        self.assertEqual(load["currentTime"], 12.5)
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="SEEK"), [])
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]["media"]
+                         ["metadata"]["title"], "first video.mp4")
+        self.assertIn("diop: casting first video.mp4 to 127.0.0.1, resuming at 12.5s", self.logs)
+
+    def test_a_zero_start_time_logs_no_resuming(self):
+        session = self.make_session()
+        session.start(self.path("first video.mp4"), start_time=0.0)
+        self.assertIn("diop: casting first video.mp4 to 127.0.0.1", self.logs)
+        self.assertEqual([line for line in self.logs if "resuming at" in line], [])
+
+    def test_the_roots_callable_is_consulted_on_every_cast(self):
+        second = tempfile.mkdtemp(prefix="diop-source-")
+        self.addCleanup(shutil.rmtree, second, True)
+        video = os.path.join(second, "film.mp4")
+        with open(video, "wb") as handle:
+            handle.write(b"0" * 16)
+        roots = [self.tmpdir]
+        manager = SessionManager(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1", log=self.log,
+                                 client_factory=self.factory, prepare=self.play_prepare,
+                                 roots=lambda: list(roots))
+        self.addCleanup(manager.stop)
+        self.assertFalse(manager.cast(video)["ok"])
+        self.assertEqual(self.clients, [])
+        roots.append(second)
+        self.assertEqual(manager.cast(video), {"ok": True})
+        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING, "file": "film.mp4"})
 
     def test_stop_without_a_cast_is_a_no_op(self):
         session = self.make_session()
@@ -662,7 +734,7 @@ class SessionTest(unittest.TestCase):
         remuxed = b"remuxed bytes " * 512
         temp_dirs = []
         session = self.make_session(prepare=self.remux_prepare(remuxed, temp_dirs))
-        session.start("film.mkv")
+        session.start(self.path("film.mkv"))
         client = self.clients[0]
         load = client.payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]
         self.assertEqual(load["media"]["contentType"], "video/mp4")
@@ -697,7 +769,7 @@ class SessionTest(unittest.TestCase):
             (const.NS_MEDIA, "LOAD"), CastError("LOAD failed: INVALID_PARAMS"))
         session = self.make_session(prepare=self.remux_prepare(b"remuxed bytes", temp_dirs))
         with self.assertRaises(CastError):
-            session.start("film.mkv")
+            session.start(self.path("film.mkv"))
         self.assertEqual(session.status()["state"], const.STATE_FAILED)
         self.assertEqual(len(temp_dirs), 1)
         self.assertFalse(os.path.exists(temp_dirs[0]))
@@ -712,7 +784,7 @@ class SessionTest(unittest.TestCase):
 
         session = self.make_session(prepare=prepare)
         with self.assertRaises(CastError) as context:
-            session.start("film.mkv")
+            session.start(self.path("film.mkv"))
         self.assertEqual(str(context.exception), message)
         self.assertEqual(session.status(), {"state": const.STATE_FAILED, "file": "film.mkv"})
         self.assertEqual(self.clients, [])
@@ -736,7 +808,7 @@ class SessionTest(unittest.TestCase):
 
         def run():
             try:
-                session.start("film.mkv")
+                session.start(self.path("film.mkv"))
             except Exception as error:
                 errors.append(error)
 

@@ -1,4 +1,4 @@
-"""The library directory: listing and file-name validation."""
+"""The library directory: listing, file-name validation and cast paths."""
 
 import os
 
@@ -63,3 +63,42 @@ def resolve_file(library_dir, name):
     if os.path.dirname(os.path.realpath(path)) != root:
         raise ValueError("file does not resolve inside the library directory: %r" % (name,))
     return path
+
+
+def _inside(real_path, root):
+    """True when real_path is root or below it, comparing normalised paths."""
+    try:
+        real_root = os.path.realpath(root)
+        common = os.path.commonpath([os.path.normcase(real_root), os.path.normcase(real_path)])
+    except ValueError:
+        return False
+    return common == os.path.normcase(real_root)
+
+
+def display_name(path):
+    """Return the name to show for a cast path: its base name, or path itself."""
+    return os.path.basename(path) if isinstance(path, str) and path else path
+
+
+def resolve_path(roots, path):
+    """Return the real path of the castable file path, or raise ValueError.
+
+    A cast path is accepted only when it is a local absolute file and its real path (symlinks
+    followed) is inside one of the allowlisted roots; roots that are empty or not absolute are
+    skipped.
+    """
+    if not isinstance(path, str) or not path:
+        raise ValueError("no path given")
+    if "://" in path:
+        raise ValueError("%s is not a local file path" % path)
+    if not os.path.isabs(path):
+        raise ValueError("%s is not an absolute path" % path)
+    if not os.path.isfile(path):
+        raise ValueError("%s is not a file" % path)
+    real_path = os.path.realpath(path)
+    for root in roots or []:
+        if not isinstance(root, str) or not root or not os.path.isabs(root):
+            continue
+        if _inside(real_path, root):
+            return real_path
+    raise ValueError("%s is not inside the library directory or a Kodi video source" % path)
