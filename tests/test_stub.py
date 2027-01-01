@@ -177,8 +177,6 @@ class SilenceStubTest(unittest.TestCase):
         self.assertEqual(silence.size, 44 + 16000)
         self.assertEqual(b"".join(silence.iter_range(0, silence.size)),
                          wav_header(16000) + SILENCE_BYTE * 16000)
-        self.assertEqual(b"".join(silence.iter_range(0, silence.size)),
-                         b"".join(silence.iter_range(0, silence.size)))
 
     def test_a_slice_of_the_whole_stub_matches_the_same_bytes(self):
         silence = SilenceStub(1.0)

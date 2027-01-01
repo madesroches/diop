@@ -99,8 +99,8 @@ code generation.
   the cast`); HTTP request lines and per-frame detail are `debug`. State changes log `diop: state A
   -> B`; each cast logs exactly one `diop: timing load->playing=... currentTime>0=...` line.
 - **Errors:** one exception class per module, named `<Module>Error` — `CastError`, `ProtoError`,
-  `ControlError`, `FormatError`, `BuildError`, `ReleaseError` — raised with a message naming the
-  failing thing.
+  `ControlError`, `FormatError`, `StubError`, `BuildError`, `ReleaseError` — raised with a message
+  naming the failing thing.
   Threads and HTTP handlers catch and log rather than die (`_dispatch`, `_stream`, the control
   handlers); teardown and cleanup are best-effort (`except Exception` + `debug` log).
 - **Cast requests always go through `CastClient.request()`**, which adds a fresh positive
