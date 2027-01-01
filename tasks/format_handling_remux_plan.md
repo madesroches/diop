@@ -14,12 +14,12 @@ same one-file-per-cast HTTP server and deleted on teardown.
 
 ## Current State
 
-- `plugin.video.diop/resources/lib/const.py:36-45` — `MIME_TYPES` maps `.mp4/.m4v/.webm/.ts/.mov`
+- `plugin.video.diop/resources/lib/const.py:36-42` — `MIME_TYPES` maps `.mp4/.m4v/.webm/.ts/.mov`
   to a content type; `content_type_for` (`:72-75`) looks a name up there and falls back to
   `application/octet-stream`.
 - `plugin.video.diop/resources/lib/library.py:34` — `list_videos` skips any file whose extension is
   not in `const.MIME_TYPES`, so **MKV files are not listed at all** ("the add-on's listing hides
-  MKV until it is answered", `docs/design.md`). `tests/test_library.py:37-41` pins that exclusion.
+  MKV until it is answered", `docs/design.md`). `tests/test_library.py:38-42` pins that exclusion.
 - `plugin.video.diop/resources/lib/session.py:82-86` (`_run_start`) — serves the library file
   directly: `MediaServer(path, lan_ip, content_type=const.content_type_for(file_name))`, then
   `LOAD` with that content type. There is no classification, no ffmpeg, no temp file.
@@ -42,17 +42,15 @@ same one-file-per-cast HTTP server and deleted on teardown.
 ### Decision: ffmpeg is required on the library machine
 
 ffmpeg (with its sibling `ffprobe`) is invoked from the library machine and never vendored into
-the add-on: the add-on zip is pure Python across platforms, and a platform-specific ffmpeg binary
-is tens of megabytes. Consequences, all of them deliberate:
+the add-on. Consequences, all of them deliberate:
 
 - With `ffprobe` available: every file is classified by container and streams (table below).
 - Without `ffprobe`: an extension under `const.MIME_TYPES` is cast as-is (today's behaviour — the
   receiver is then the only judge of codecs) and an `.mkv` is refused with a message naming ffprobe
   and pointing at the new `ffmpeg_path` setting. No file that casts today stops casting because
   ffmpeg is missing.
-- A new setting `ffmpeg_path` (empty = `ffmpeg` on `PATH`) exists because a Kodi box does not
-  necessarily have ffmpeg on its `PATH`. `ffprobe` is taken from the same directory as `ffmpeg`
-  (`ffprobe.exe` beside `ffmpeg.exe` on Windows).
+- A new setting `ffmpeg_path` (empty = `ffmpeg` on `PATH`). `ffprobe` is taken from the same
+  directory as `ffmpeg` (`ffprobe.exe` beside `ffmpeg.exe` on Windows).
 
 ### Classification table (`docs/design.md` gets this table)
 
@@ -63,11 +61,11 @@ MP3/Opus/FLAC (Vorbis cannot go into MP4). Supported subtitles: SRT (`subrip`) a
 
 | Container (extension) | Video | Audio | Subtitles | Action |
 |---|---|---|---|---|
-| MP4, M4V, MOV, WebM, MP2T (`.mp4 .m4v .mov .webm .ts`) | supported | none, or ≥1 supported | none, or ≥1 supported | cast as-is, `content_type_for(name)` |
+| MP4, M4V, MOV, WebM, MP2T (`.mp4 .m4v .mov .webm .ts`) | supported | none, or ≥1 supported | – (not checked) | cast as-is, `content_type_for(name)` |
 | MKV (`.mkv`) | in the MP4-copyable set | none, or ≥1 in the MP4-copyable set | none, or ≥1 supported | remux to MP4 (`video/mp4`), first supported audio track |
 | any | outside the supported set (MPEG-2, VC-1, WMV3…) | – | – | refuse: video codec |
 | any | supported | streams present, none supported (DTS, TrueHD…) | – | refuse: audio codec |
-| any | supported | supported | streams present, none supported (PGS, VobSub, ASS…) | refuse: subtitle codec |
+| MKV | supported | supported | streams present, none supported (PGS, VobSub, ASS…) | refuse: subtitle codec |
 | MKV | VP8 video, or Vorbis-only audio | – | – | refuse: cannot be stream-copied into MP4 |
 | MKV | in the MP4-copyable set | supported | supported | remux to MP4, subtitles dropped (`-sn`) |
 | anything else (e.g. `.avi`) | – | – | – | refuse: unsupported file type |
@@ -76,18 +74,23 @@ MP3/Opus/FLAC (Vorbis cannot go into MP4). Supported subtitles: SRT (`subrip`) a
 Cover art is skipped: a video stream with `disposition.attached_pic == 1` is not the film's video
 stream. A file with no video stream at all is refused.
 
-Subtitles are classified only to decide remux-vs-refuse: a file whose subtitle streams are all
-unsupported is refused (the issue's "PGS-only" case), and in this change no subtitle track is
-carried to the TV — an SRT→WebVTT sidecar needs a second URL on the media server, which the
-one-file-per-cast rule forbids without a design change (recorded as deferred).
+Subtitles are classified only to decide remux-vs-refuse: an MKV whose subtitle streams are all
+unsupported is refused (the issue's "PGS-only" case), while a file cast as-is is never refused for
+its subtitles — an `.mp4` carrying `mov_text`, or a `.ts` carrying DVB/teletext subtitles, casts as
+it does today. In this change no subtitle track is carried to the TV — an SRT→WebVTT sidecar needs
+a second URL on the media server, which the one-file-per-cast rule forbids without a design change
+(recorded as deferred).
 
 Refusal messages are one user-readable line each (they surface as a Kodi notification from
 `default.py:43` and as the `/cast` reply error), always naming the file, the offending codec by
 label and what would be needed:
 
-- `cannot cast <name>: video codec MPEG-2 is not decoded by the TV (H.264, HEVC, VP9 and AV1 are)`
+- `cannot cast <name>: video codec MPEG-2 is not decoded by the TV (H.264, HEVC, VP9, VP8 and AV1 are)`
 - `cannot cast <name>: audio codec DTS is not supported by the TV and diop does not transcode (AAC, AC-3, E-AC-3, MP3, Opus, Vorbis and FLAC are)`
-- `cannot cast <name>: subtitle codec PGS is not supported by the TV (only SRT text subtitles are)`
+- `cannot cast <name>: subtitle codec PGS is not supported by the TV (only SRT and WebVTT text subtitles are)`
+- `cannot cast <name>: MKV with VP8 video or Vorbis-only audio cannot be stream-copied into MP4 (H.264, HEVC, VP9, AV1, AAC, AC-3, E-AC-3, MP3, Opus and FLAC can)`
+- `cannot cast <name>: no video stream found`
+- `cannot cast <name>: unsupported file type (only .mp4 .m4v .mov .webm .ts and .mkv are)`
 - `cannot cast <name>: remuxing MKV needs ffprobe, which is unavailable` when `ffprobe` was not
   found
 - `cannot cast <name>: could not inspect the file with ffprobe (<probe error>)` when the probe
@@ -95,7 +98,8 @@ label and what would be needed:
 - `cannot cast <name>: <ffmpeg's own error line>` when the remux itself fails
 
 Friendly labels (`hdmv_pgs_subtitle` → PGS, `dts` → DTS, `dvd_subtitle`/`dvdsub` → VobSub,
-`mpeg2video` → MPEG-2, …) with the raw ffprobe `codec_name` as the fallback for anything unknown.
+`mpeg2video` → MPEG-2, `ass` → ASS, …) with the raw ffprobe `codec_name` as the fallback for
+anything unknown.
 
 ### New module `plugin.video.diop/resources/lib/format.py`
 
@@ -128,7 +132,8 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
 - `classify(path, probe=None, ffmpeg=DEFAULT_FFMPEG)` → `Plan`; **never raises**: a `FormatError`
   from the probe — including the `OSError`s `probe_streams` maps to one — is caught and becomes
   the extension-only fallback above. `probe` defaults to `probe_streams` and is injectable for
-  tests, so the whole table is testable without ffmpeg.
+  tests, so the whole table is testable without ffmpeg. The extension is lower-cased first (as
+  `content_type_for` does), so `.MKV` and `.MP4` classify like `.mkv` and `.mp4`.
 - `remux_command(plan, destination, ffmpeg=DEFAULT_FFMPEG)` → argv, exactly:
 
   ```
@@ -259,7 +264,8 @@ Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
 
 ## Decisions
 
-- (none yet; settled outcomes are recorded here as the run proceeds)
+- ffmpeg and ffprobe are required on the library machine and never vendored; without ffprobe an
+  extension-only fallback casts supported extensions as-is and refuses MKV.
 
 ## Documentation
 
@@ -291,13 +297,15 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
 - `tests/test_format.py` (new file, adds `plugin.video.diop/resources/lib` to `sys.path` like
   `test_session.py`), all pure-Python against injected fakes:
   - `classify` table via `subTest` with a fake `probe` returning crafted ffprobe JSON:
-    mp4 H.264+AAC → `play`/`video/mp4`; webm VP9+Opus → `play`/`video/webm`; ts H.264+MP3 →
-    `play`/`video/mp2t`; mkv H.264+AC-3 → `remux`/`video/mp4` with the right stream indices;
-    mkv HEVC+AAC → `remux` (HEVC); mkv H.264 with audio `[dts, ac3]` → `remux` picking the AC-3
-    index; mkv H.264 + cover-art video stream + real video stream → remux maps the real video
-    index; mkv video-only (no audio) → `remux` with `audio is None`; mkv H.264+DTS-only →
-    `refuse`, reason naming the file and `DTS`; mkv H.264+AC-3+PGS-only subtitles → `refuse`,
-    reason naming `PGS`; mkv H.264+AC-3+SRT subtitle → `remux`; mkv H.264+Vorbis-only →
+    mp4 H.264+AAC → `play`/`video/mp4`; mp4 H.264+AAC with a `mov_text` subtitle → `play`; webm
+    VP9+Opus → `play`/`video/webm`; ts H.264+MP3 → `play`/`video/mp2t`; ts H.264+MP3 with a DVB
+    subtitle → `play`; `film.MKV` H.264+AC-3 → `remux`; `film.MP4` H.264+AAC → `play`; mkv
+    H.264+AC-3 → `remux`/`video/mp4` with the right stream indices; mkv HEVC+AAC → `remux` (HEVC);
+    mkv H.264 with audio `[dts, ac3]` → `remux` picking the AC-3 index; mkv H.264 + cover-art
+    video stream + real video stream → remux maps the real video index; mkv video-only (no audio)
+    → `remux` with `audio is None`; mkv H.264+DTS-only → `refuse`, reason naming the file and
+    `DTS`; mkv H.264+AC-3+PGS-only subtitles → `refuse`, reason naming `PGS`; mkv H.264+AC-3+SRT
+    subtitle → `remux`; mkv H.264+AC-3+WebVTT subtitle → `remux`; mkv H.264+Vorbis-only →
     `refuse`; mkv VP8 video → `refuse`; mkv MPEG-2 video → `refuse` naming `MPEG-2`; mkv with no
     video stream → `refuse`; `.avi` → `refuse` naming the file type.
   - probe failure fallback: a `probe` raising `FormatError` gives `play` for `.mp4`/`.webm`/`.ts`
@@ -337,11 +345,11 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   - abort during remux: `prepare` raising `FormatError("cast aborted while remuxing ...")` after
     `session.stop()` set the abort event → state `idle`, nothing sent to a client, no temp dir
     left.
-  - the `make_session` helper (`tests/test_session.py:157`) and the two `SessionManager(...)`
+  - the `make_session` helper (`tests/test_session.py:156`) and the two `SessionManager(...)`
     sites (`:346`, `:363`) gain a `play`-style passthrough fake `prepare` accepting `ffmpeg=`,
-    `log=` and `should_abort=` (`SessionManager.cast` forwards only `log`/`client_factory`
-    today, so it needs the same `prepare` pass-through as `ffmpeg`), so the existing tests keep
-    using `const.content_type_for` and never spawn `ffprobe`.
+    `log=` and `should_abort=` (`SessionManager.cast` forwards only `bind_host`, `log` and
+    `client_factory` today, so it needs the same `prepare` pass-through as `ffmpeg`), so the
+    existing tests keep using `const.content_type_for` and never spawn `ffprobe`.
 - `tests/test_library.py`: the extension-filter test now expects `y.mkv` in the listing
   (`const.LIBRARY_EXTENSIONS`), while `noext`, `z.txt` and dotfiles stay out; add a `subTest`-style
   case that `.MKV` (uppercase) is listed too.
@@ -366,9 +374,9 @@ WSL, cast the MP4 from Windows Python) is the only live check that does not need
    - the same AC-3 fixture plus an ASS subtitle track (`-c:s ass` from a two-line SRT) →
      `mkv-h264-ac3-ass.mkv` (ffmpeg has no PGS encoder; any unsupported subtitle codec takes the
      same branch, and PGS codec names are covered by the unit tests)
-   Then run classification from WSL Python against the real files:
-   `python3 -c` in the repo root importing `format` — expected: `remux` for `mkv-h264-ac3.mkv`,
-   `refuse` naming `DTS` for `mkv-h264-dts.mkv`, `refuse` naming `ASS` for
+   Then run classification from WSL Python against the real files: a scratch script importing
+   `format`, run with `PYTHONPATH=plugin.video.diop/resources/lib` — expected: `remux` for
+   `mkv-h264-ac3.mkv`, `refuse` naming `DTS` for `mkv-h264-dts.mkv`, `refuse` naming `ASS` for
    `mkv-h264-ac3-ass.mkv`. Catches what a fake probe cannot: real ffprobe codec names and JSON.
 2. **MKV (H.264 + AC-3) plays on the Streamer via remux, with the correct duration** — with a
    Windows ffmpeg/ffprobe (downloaded static build in the scratch root) run the live cast from
@@ -377,11 +385,13 @@ WSL, cast the MP4 from Windows Python) is the only live check that does not need
    (video=h264, audio=ac3) to ...`, `diop: remux finished in ...s`, `state connecting ->
    launching -> loading -> buffering -> playing`, a `MEDIA_STATUS` with `media.duration` ≈ 20 and
    `GET /<token>/mkv-h264-ac3.mp4 ... 206` from `192.168.2.157`, the picture on the TV, and no
-   `diop-remux-*` directory left after `stop()`. If no Windows ffmpeg can be obtained: run
-   `format.remux_command` from WSL ffmpeg to produce the MP4 and live-cast that MP4 from Windows
-   Python — that still proves the receiver decodes AC-3 in the remuxed MP4 and reports the right
-   duration. Record the observed `MEDIA_STATUS` payload in `docs/cast-notes.md`. Not automated:
-   needs the physical Streamer and a reachable ffmpeg.
+   `diop-remux-*` directory left after `stop()`. The two `diop: remux*` lines and the no
+   `diop-remux-*` directory check apply only to the primary path; in the fallback the session
+   takes the extension-only `PLAY` path (no remux line, no temp dir). If no Windows ffmpeg can be
+   obtained: run `format.remux_command` from WSL ffmpeg to produce the MP4 and live-cast that MP4
+   from Windows Python — that still proves the receiver decodes AC-3 in the remuxed MP4 and
+   reports the right duration. Record the observed `MEDIA_STATUS` payload in `docs/cast-notes.md`.
+   Not automated: needs the physical Streamer and a reachable ffmpeg.
 
 ## Open Questions
 
