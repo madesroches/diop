@@ -20,6 +20,8 @@ out of scope.
   page-size aligned. Play accepts 37 while the TV floor is 34; targeting it early avoids a retrofit.
 - Rust core builds for `aarch64-linux-android` with `cargo-ndk`; UI in Kotlin with Compose for TV.
   (Open: Flutter with a Dart binding, as Mydia does.)
+- The Android app is the display node (below). With a Kodi display bridge the player is Kodi's, so
+  the UI choice matters only for the standalone player.
 
 ## Android 17 local network permission
 
@@ -49,13 +51,52 @@ iroh, by node key. Two candidates, not yet chosen:
   dependencies.
 - `iroh-blobs` with range reads: files, verified streaming, seeking.
 
-Pairing UX is open: a ticket (node address), a QR code, or a short claim code as Mydia uses.
+## Nodes and bridges
+
+- **Node** — an iroh endpoint that moves bytes. A **source node** holds media and answers range
+  reads; a **display node** pulls ranges from a source node and hands them to a player. A node
+  knows nothing about Kodi or about any bridge.
+- **Bridge** — a UI adapter that lets an existing front-end use a node. A **source bridge** (a
+  Kodi video add-on next to the library) registers file paths with the source node. A **display
+  bridge** (a Kodi video add-on on the TV) lists what the display node offers and resolves one for
+  playback. A bridge never moves media and holds no iroh binding; the node holds the native code.
+
+The seam is loopback HTTP:
+
+- Source node: `POST /offer {path, title, duration}` — the source bridge registers a file; the node
+  serves it as range reads over iroh.
+- Display node: `GET /offers` — what paired sources expose (title, duration, path, node key).
+- Display node: `POST /pull {source, path}` → `http://127.0.0.1:port/stream/<id>`, honouring
+  `Range`, so seeking behaves normally while the node does iroh range reads underneath.
+
+In Kodi the display bridge is a Python video add-on: list `/offers`, call `setResolvedUrl` with the
+loopback URL. On Android the display node must be running first, so the bridge launches it with
+`StartAndroidActivity(package, ...)` and polls the port. The node app, not Kodi, carries the
+`ACCESS_LOCAL_NETWORK` prompt. A Kodi VFS add-on would make `iroh://` a filesystem, but VFS add-ons
+are C++; the loopback path gets seeking without native code inside Kodi.
+
+Names, so they stay straight: source node, display node, source bridge, display bridge. "Stream
+writer" was the working label for a bridge; a bridge never writes media, the node moves it.
+
+## Pairing and control
+
+Open: a ticket (node address), a QR code, or a short claim code as Mydia uses.
+
+The shape closest to the Yatse remote: the phone scans the source node's ticket and browses its
+offers; the display node shows its own ticket, the phone scans that too; picking a movie sends the
+display node "play X from source Y". The display node dials the source node directly — the phone
+is a remote and never in the media path.
+
+Whoever holds the display node's ticket can drive it: accept the first connection on the TV, and
+let tickets be shown on demand and revoked.
 
 ## Playback
 
-ExoPlayer/Media3 with hardware decode. Video reaches it over a loopback HTTP endpoint that
-translates requests into iroh stream reads, so seeking, buffering and bitrate switching behave
-normally; a custom Media3 `DataSource` is the lighter alternative.
+Two surfaces, one endpoint. Standalone, the display node plays with ExoPlayer/Media3 and hardware
+decode; with a display bridge, Kodi's player renders. Both read the display node's loopback HTTP
+endpoint, which translates `Range` requests into iroh stream reads, so seeking, buffering and
+bitrate switching behave normally; a custom Media3 `DataSource` is the lighter alternative for the
+standalone path.
 
 ## Play Store
 
@@ -78,6 +119,6 @@ normally; a custom Media3 `DataSource` is the lighter alternative.
 
 - Live (`iroh-live`) or files (`iroh-blobs`) first?
 - Kotlin Compose for TV, or Flutter like Mydia?
+- Display bridge in the first milestone, or the standalone player first?
 - iroh's public relays, or a relay we run?
 - Distribution: sideload, F-Droid, Play Store?
-- Does the TV ever publish, or only watch?
