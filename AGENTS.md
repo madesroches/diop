@@ -109,8 +109,9 @@ code generation.
   `diop-control`; `start()` is idempotent and `stop()` joins its thread.
 - **Tests:** `unittest` only — no pytest, no mocking library. Hand-written fakes stand in for the
   network and Kodi (`FakeCastClient` in `test_session.py`, `FakeSocket`/`FakeCastClient` in
-  `test_cast.py`, the fake `xbmc*` modules installed in `sys.modules` by `test_default.py` and
-  `test_kodi.py`). Each test module puts `plugin.video.diop/resources/lib` (and `tools/` for the
+  `test_cast.py`, the shared fake `xbmc*` modules installed in `sys.modules` by
+  `fake_xbmc.install()`, used by `test_default.py`, `test_kodi.py` and `test_context.py`). Each test
+  module puts `plugin.video.diop/resources/lib` (and `tools/` for the
   tools tests) on `sys.path` before importing. Threaded expectations poll with a
   `wait_for(predicate, timeout)` helper, not `sleep`; temp dirs come from `tempfile.mkdtemp` with
   `addCleanup`. Test names are full sentences describing behaviour

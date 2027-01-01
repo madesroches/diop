@@ -66,7 +66,7 @@ install from the repository.
 4. Open Video add-ons → Diop, pick a file. "Stop casting" is the first item of the listing.
 
 MP4, M4V, WebM, TS and MOV files are cast as-is; an MKV is stream-copied into a `faststart` MP4
-(no re-encode, subtitles dropped) before the TV is told to play it, so the play action blocks
+(no re-encode, subtitles dropped) before the TV is told to play it, so the cast action blocks
 for the length of the copy and shows the "Casting …" notification only afterwards. A file the
 TV cannot play — MPEG-2/VC-1 video, DTS-only or TrueHD audio, an MKV whose subtitles are only
 PGS/VobSub/ASS — is refused with a notification naming the file and the codec; audio and

@@ -1,9 +1,7 @@
-import json
 import os
 import shutil
 import sys
 import tempfile
-import types
 import unittest
 import urllib.parse
 
@@ -11,83 +9,11 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ADDON_DIR = os.path.join(REPO_ROOT, "plugin.video.diop")
 sys.path.insert(0, os.path.join(ADDON_DIR, "resources", "lib"))
 sys.path.insert(0, ADDON_DIR)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import fake_xbmc  # noqa: E402
 
-def install():
-    """Install the fake xbmc* modules and reset what they record; return the fake xbmc."""
-    xbmc = sys.modules.setdefault("xbmc", types.ModuleType("xbmc"))
-    xbmc.LOGDEBUG, xbmc.LOGINFO, xbmc.LOGWARNING, xbmc.LOGERROR = 0, 1, 2, 3
-    xbmc.logs = []
-    xbmc.builtins = []
-    xbmc.jsonrpc_requests = []
-    xbmc.jsonrpc_reply = lambda request: '{"jsonrpc": "2.0", "result": null, "id": 1}'
-
-    def log(message, level=1):
-        xbmc.logs.append((message, level))
-
-    def executebuiltin(command):
-        xbmc.builtins.append(command)
-
-    def executeJSONRPC(request):
-        xbmc.jsonrpc_requests.append(json.loads(request))
-        return xbmc.jsonrpc_reply(request)
-
-    xbmc.log = log
-    xbmc.executebuiltin = executebuiltin
-    xbmc.executeJSONRPC = executeJSONRPC
-
-    xbmcaddon = sys.modules.setdefault("xbmcaddon", types.ModuleType("xbmcaddon"))
-    xbmcaddon.settings = {}
-
-    class Addon:
-        def __init__(self, addon_id):
-            self.addon_id = addon_id
-
-        def getSetting(self, name):
-            return xbmcaddon.settings.get(name, "")
-
-    xbmcaddon.Addon = Addon
-
-    xbmcgui = sys.modules.setdefault("xbmcgui", types.ModuleType("xbmcgui"))
-    xbmcgui.notifications = []
-
-    class Dialog:
-        def notification(self, heading, message, time=5000, **kwargs):
-            xbmcgui.notifications.append((heading, message))
-
-    class ListItem:
-        def __init__(self, label="", **kwargs):
-            self.label = label
-
-    xbmcgui.Dialog = Dialog
-    xbmcgui.ListItem = ListItem
-
-    xbmcplugin = sys.modules.setdefault("xbmcplugin", types.ModuleType("xbmcplugin"))
-    xbmcplugin.directory_items = []
-    xbmcplugin.resolved = []
-    xbmcplugin.ended = []
-
-    class Plugin:
-        def addDirectoryItem(self, handle, url, listitem, isFolder=False):
-            xbmcplugin.directory_items.append((handle, url, listitem.label, isFolder))
-
-        def endOfDirectory(self, handle, **kwargs):
-            xbmcplugin.ended.append(handle)
-
-        def setResolvedUrl(self, handle, succeeded, listitem):
-            xbmcplugin.resolved.append((handle, succeeded))
-
-    plugin = Plugin()
-    xbmcplugin.addDirectoryItem = plugin.addDirectoryItem
-    xbmcplugin.endOfDirectory = plugin.endOfDirectory
-    xbmcplugin.setResolvedUrl = plugin.setResolvedUrl
-
-    xbmcvfs = sys.modules.setdefault("xbmcvfs", types.ModuleType("xbmcvfs"))
-    xbmcvfs.translatePath = lambda path: path
-    return xbmc
-
-
-install()
+fake_xbmc.install()
 
 import control  # noqa: E402
 import default  # noqa: E402
@@ -98,7 +24,7 @@ PLUGIN_BASE = "plugin://plugin.video.diop/"
 
 class DefaultTest(unittest.TestCase):
     def setUp(self):
-        self.xbmc = install()
+        self.xbmc = fake_xbmc.install()
         self.xbmcplugin = sys.modules["xbmcplugin"]
         self.xbmcgui = sys.modules["xbmcgui"]
         self.tmpdir = tempfile.mkdtemp(prefix="diop-default-")

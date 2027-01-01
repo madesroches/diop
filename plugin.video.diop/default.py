@@ -59,7 +59,7 @@ def _list(handle, base_url, library_dir):
 
 def _cast(handle, settings, path, title, start_time):
     """Ask the service to cast path; notify the outcome and return whether it started."""
-    name = title or (os.path.basename(path) if isinstance(path, str) and path else path)
+    name = title or library.display_name(path)
     try:
         control.cast_path(kodi.control_json_path(), path, title=title, start_time=start_time)
         kodi.notify("Casting %s to %s" % (name, settings["device_name"]))

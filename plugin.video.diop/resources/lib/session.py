@@ -1,7 +1,6 @@
 """One cast from request to teardown: media server, Cast client, state machine."""
 
 import json
-import os
 import shutil
 import threading
 import time
@@ -67,7 +66,7 @@ class CastSession:
 
     def start(self, path, title=None, start_time=0.0):
         """Cast path to the configured device; raise CastError when it fails or is aborted."""
-        name = os.path.basename(path) if isinstance(path, str) and path else path
+        name = library.display_name(path)
         try:
             resolved = library.resolve_path(self._roots(), path)
         except ValueError as error:
@@ -430,7 +429,7 @@ class SessionManager:
 
     def cast(self, path, title=None, start_time=0.0):
         """Start a cast of path at start_time, stopping the active one first."""
-        name = os.path.basename(path) if isinstance(path, str) and path else path
+        name = library.display_name(path)
         with self._cast_lock:
             with self._lock:
                 previous = self._active

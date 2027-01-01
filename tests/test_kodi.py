@@ -1,70 +1,16 @@
 import json
 import os
 import sys
-import types
 import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ADDON_DIR = os.path.join(REPO_ROOT, "plugin.video.diop")
 sys.path.insert(0, os.path.join(ADDON_DIR, "resources", "lib"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import fake_xbmc  # noqa: E402
 
-def install():
-    """Install the fake xbmc* modules and reset what they record; return the fake xbmc."""
-    xbmc = sys.modules.setdefault("xbmc", types.ModuleType("xbmc"))
-    xbmc.LOGDEBUG, xbmc.LOGINFO, xbmc.LOGWARNING, xbmc.LOGERROR = 0, 1, 2, 3
-    xbmc.logs = []
-    xbmc.builtins = []
-    xbmc.jsonrpc_requests = []
-    xbmc.replies = {}
-
-    def log(message, level=1):
-        xbmc.logs.append((message, level))
-
-    def executebuiltin(command):
-        xbmc.builtins.append(command)
-
-    def executeJSONRPC(request):
-        payload = json.loads(request)
-        xbmc.jsonrpc_requests.append(payload)
-        return xbmc.replies.get(payload.get("method"), '{"jsonrpc": "2.0", "result": null, "id": 1}')
-
-    xbmc.log = log
-    xbmc.executebuiltin = executebuiltin
-    xbmc.executeJSONRPC = executeJSONRPC
-
-    xbmcaddon = sys.modules.setdefault("xbmcaddon", types.ModuleType("xbmcaddon"))
-    xbmcaddon.settings = {}
-
-    class Addon:
-        def __init__(self, addon_id):
-            self.addon_id = addon_id
-
-        def getSetting(self, name):
-            return xbmcaddon.settings.get(name, "")
-
-    xbmcaddon.Addon = Addon
-
-    xbmcgui = sys.modules.setdefault("xbmcgui", types.ModuleType("xbmcgui"))
-    xbmcgui.notifications = []
-
-    class Dialog:
-        def notification(self, heading, message, time=5000, **kwargs):
-            xbmcgui.notifications.append((heading, message))
-
-    class ListItem:
-        def __init__(self, label="", **kwargs):
-            self.label = label
-
-    xbmcgui.Dialog = Dialog
-    xbmcgui.ListItem = ListItem
-
-    xbmcvfs = sys.modules.setdefault("xbmcvfs", types.ModuleType("xbmcvfs"))
-    xbmcvfs.translatePath = lambda path: path
-    return xbmc
-
-
-install()
+fake_xbmc.install()
 
 import kodi  # noqa: E402
 
@@ -97,7 +43,7 @@ class FakeListItem:
 
 class KodiTest(unittest.TestCase):
     def setUp(self):
-        self.xbmc = install()
+        self.xbmc = fake_xbmc.install()
 
     def reply(self, method, result):
         self.xbmc.replies[method] = json.dumps({"jsonrpc": "2.0", "result": result, "id": 1})
@@ -219,7 +165,7 @@ class KodiTest(unittest.TestCase):
 
 class ListItemTargetTest(unittest.TestCase):
     def setUp(self):
-        self.xbmc = install()
+        self.xbmc = fake_xbmc.install()
         original = getattr(sys, "listitem", None)
         self.addCleanup(self.restore_listitem, original)
         if hasattr(sys, "listitem"):

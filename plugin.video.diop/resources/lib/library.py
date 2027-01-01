@@ -75,6 +75,11 @@ def _inside(real_path, root):
     return common == os.path.normcase(real_root)
 
 
+def display_name(path):
+    """Return the name to show for a cast path: its base name, or path itself."""
+    return os.path.basename(path) if isinstance(path, str) and path else path
+
+
 def resolve_path(roots, path):
     """Return the real path of the castable file path, or raise ValueError.
 
