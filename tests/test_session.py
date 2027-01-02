@@ -206,29 +206,38 @@ class SessionCase(unittest.TestCase):
         self.clients.append(client)
         return client
 
-    def play_prepare(self, path, ffmpeg=None, log=None, should_abort=None):
+    def play_prepare(self, path, ffmpeg=None, log=None):
         """A passthrough prepare: serve the library file as-is, like the extension fallback."""
-        return format.Prepared(path, const.content_type_for(os.path.basename(path)), None, None)
+        return format.Prepared(path, const.content_type_for(os.path.basename(path)), None)
 
     def duration_prepare(self, duration):
         """A passthrough prepare that reports a probed duration, like a successful ffprobe."""
-        def prepare(path, ffmpeg=None, log=None, should_abort=None):
-            return format.Prepared(path, const.content_type_for(os.path.basename(path)), None,
-                                   duration)
+        def prepare(path, ffmpeg=None, log=None):
+            return format.Prepared(path, const.content_type_for(os.path.basename(path)), duration)
         return prepare
 
-    def remux_prepare(self, content=b"remuxed bytes", temp_dirs=None, duration=None):
-        """A prepare that writes a remuxed file into its own temp dir, like a real remux."""
-        def prepare(path, ffmpeg=None, log=None, should_abort=None):
-            temp_dir = tempfile.mkdtemp(prefix="diop-remux-")
-            if temp_dirs is not None:
-                temp_dirs.append(temp_dir)
-            destination = os.path.join(temp_dir,
-                                       os.path.splitext(os.path.basename(path))[0] + ".mp4")
-            with open(destination, "wb") as handle:
-                handle.write(content)
-            return format.Prepared(destination, "video/mp4", temp_dir, duration)
+    def gated_prepare(self, entered, gate, duration=None, failing=None, calls=1):
+        """A prepare that signals entered and waits for gate on its first calls, then plays or
+        refuses the file."""
+        remaining = [calls]
+
+        def prepare(path, ffmpeg=None, log=None):
+            if remaining[0] > 0:
+                remaining[0] -= 1
+                entered.set()
+                gate.wait(5.0)
+            if failing is not None:
+                raise format.FormatError(failing)
+            return format.Prepared(path, const.content_type_for(os.path.basename(path)), duration)
         return prepare
+
+    def make_manager(self, prepare=None, ffmpeg=const.DEFAULT_FFMPEG):
+        manager = SessionManager(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1", log=self.log,
+                                 client_factory=self.factory, ffmpeg=ffmpeg,
+                                 prepare=prepare or self.play_prepare,
+                                 kodi_player=self.kodi_player)
+        self.addCleanup(manager.stop)
+        return manager
 
     def make_session(self, prepare=None, kodi_player=DEFAULT_KODI_PLAYER):
         if kodi_player is DEFAULT_KODI_PLAYER:
@@ -470,9 +479,9 @@ class SessionTest(SessionCase):
     def test_manager_forwards_the_ffmpeg_path_to_prepare(self):
         seen = []
 
-        def prepare(path, ffmpeg=None, log=None, should_abort=None):
+        def prepare(path, ffmpeg=None, log=None):
             seen.append(ffmpeg)
-            return format.Prepared(path, const.content_type_for(os.path.basename(path)), None, None)
+            return format.Prepared(path, const.content_type_for(os.path.basename(path)), None)
 
         manager = SessionManager(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1",
                                  log=self.log, client_factory=self.factory,
@@ -813,19 +822,18 @@ class SessionTest(SessionCase):
         self.assertEqual(session.status()["state"], const.STATE_IDLE)
         self.assertEqual(self.clients, [])
 
-    def test_remuxed_file_is_served_and_removed_on_stop(self):
-        self.write_file("film.mkv", b"source mkv bytes")
-        remuxed = b"remuxed bytes " * 512
-        temp_dirs = []
-        session = self.make_session(prepare=self.remux_prepare(remuxed, temp_dirs))
+    def test_an_mkv_is_served_as_the_library_file_with_range(self):
+        mkv = b"source mkv bytes " * 256
+        self.write_file("film.mkv", mkv)
+        session = self.make_session()
         session.start(self.path("film.mkv"))
         client = self.clients[0]
         load = client.payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]
-        self.assertEqual(load["media"]["contentType"], "video/mp4")
+        self.assertEqual(load["media"]["contentType"], "video/x-matroska")
         match = re.match(r"^http://127\.0\.0\.1:(\d+)(/.+)$", load["media"]["contentId"])
         self.assertIsNotNone(match, load["media"]["contentId"])
         port, url_path = int(match.group(1)), match.group(2)
-        self.assertTrue(url_path.endswith("/film.mp4"), url_path)
+        self.assertTrue(url_path.endswith("/film.mkv"), url_path)
 
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         self.addCleanup(conn.close)
@@ -833,37 +841,23 @@ class SessionTest(SessionCase):
         response = conn.getresponse()
         body = response.read()
         self.assertEqual(response.status, 200)
-        self.assertEqual(response.getheader("Content-Type"), "video/mp4")
-        self.assertEqual(body, remuxed)
+        self.assertEqual(response.getheader("Content-Type"), "video/x-matroska")
+        self.assertEqual(body, mkv)
         conn.request("GET", url_path, headers={"Range": "bytes=10-19"})
         response = conn.getresponse()
         ranged = response.read()
         self.assertEqual(response.status, 206)
-        self.assertEqual(ranged, remuxed[10:20])
+        self.assertEqual(ranged, mkv[10:20])
 
         session.stop()
-        self.assertEqual(len(temp_dirs), 1)
-        self.assertFalse(os.path.exists(temp_dirs[0]))
-        self.assertTrue(os.path.exists(os.path.join(self.tmpdir, "film.mkv")))
-
-    def test_a_failed_cast_after_a_remux_removes_the_temp_dir(self):
-        self.write_file("film.mkv", b"source mkv bytes")
-        temp_dirs = []
-        self.configure = lambda client: client.replies.__setitem__(
-            (const.NS_MEDIA, "LOAD"), CastError("LOAD failed: INVALID_PARAMS"))
-        session = self.make_session(prepare=self.remux_prepare(b"remuxed bytes", temp_dirs))
-        with self.assertRaises(CastError):
-            session.start(self.path("film.mkv"))
-        self.assertEqual(session.status()["state"], const.STATE_FAILED)
-        self.assertEqual(len(temp_dirs), 1)
-        self.assertFalse(os.path.exists(temp_dirs[0]))
+        self.assertTrue(os.path.exists(self.path("film.mkv")))
 
     def test_refusal_fails_the_cast_without_touching_the_receiver(self):
         self.write_file("film.mkv", b"source mkv bytes")
-        message = ("cannot cast film.mkv: subtitle codec PGS is not supported by the TV "
-                   "(only SRT and WebVTT text subtitles are)")
+        message = ("cannot cast film.mkv: audio codec DTS is not supported by the TV and diop "
+                   "does not transcode (AAC, AC-3, E-AC-3, MP3, Opus, Vorbis and FLAC are)")
 
-        def prepare(path, ffmpeg=None, log=None, should_abort=None):
+        def prepare(path, ffmpeg=None, log=None):
             raise format.FormatError(message)
 
         session = self.make_session(prepare=prepare)
@@ -875,19 +869,11 @@ class SessionTest(SessionCase):
         self.assertEqual(self.levels_of("diop: cast failed: " + message), ["error"])
         self.assertEqual([line for line in self.logs if line.startswith("diop: serving ")], [])
 
-    def test_abort_during_remux_leaves_idle_with_nothing_sent(self):
+    def test_stop_during_prepare_leaves_idle_with_nothing_sent(self):
         self.write_file("film.mkv", b"source mkv bytes")
         entered = threading.Event()
         gate = threading.Event()
-        aborts = []
-
-        def prepare(path, ffmpeg=None, log=None, should_abort=None):
-            entered.set()
-            gate.wait(5.0)
-            aborts.append(should_abort())
-            raise format.FormatError("cannot cast film.mkv: cast aborted while remuxing")
-
-        session = self.make_session(prepare=prepare)
+        session = self.make_session(prepare=self.gated_prepare(entered, gate))
         errors = []
 
         def run():
@@ -905,13 +891,165 @@ class SessionTest(SessionCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], CastError)
-        self.assertEqual(str(errors[0]), "cannot cast film.mkv: cast aborted while remuxing")
-        self.assertEqual(aborts, [True])
+        self.assertEqual(str(errors[0]), "cast aborted")
         self.assertEqual(session.status(), {"state": const.STATE_IDLE, "file": "film.mkv"})
         self.assertEqual(self.clients, [])
         self.assertEqual([line for line in self.logs if line.startswith("diop: serving ")], [])
-        self.assertTrue(any(line.startswith("diop: cast aborted: cannot cast film.mkv")
-                            for line in self.logs))
+        self.assertEqual(self.levels_of("diop: cast aborted: cast aborted"), ["info"])
+
+
+class SessionManagerCastTest(SessionCase):
+    """SessionManager: a duplicate cast coalesces into the active one, another cast replaces it."""
+
+    def cast_in_thread(self, manager, results, *args, **kwargs):
+        thread = threading.Thread(target=lambda: results.append(manager.cast(*args, **kwargs)),
+                                  daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5.0)
+        return thread
+
+    def test_a_duplicate_while_the_first_cast_prepares_waits_and_gets_no_stub_url(self):
+        entered = threading.Event()
+        gate = threading.Event()
+        manager = self.make_manager(prepare=self.gated_prepare(entered, gate, duration=60.0))
+        path = self.path("first video.mp4")
+        firsts = []
+        duplicates = []
+        first = self.cast_in_thread(manager, firsts, path)
+        self.assertTrue(entered.wait(3.0))
+        self.cast_in_thread(manager, duplicates, path)
+        self.assertTrue(wait_for(lambda: any("coalesced" in line for line in self.logs)))
+        gate.set()
+        first.join(5.0)
+        self.assertTrue(wait_for(lambda: len(duplicates) == 1))
+
+        self.assertEqual(len(firsts), 1)
+        self.assertTrue(firsts[0]["ok"])
+        self.assertRegex(firsts[0]["stub_url"],
+                         r"^http://127\.0\.0\.1:\d+/[0-9a-f]{32}/stub\.wav$")
+        self.assertEqual(firsts[0]["duration"], 60.0)
+        self.assertEqual(duplicates, [{"ok": True}])
+        self.assertEqual(len(self.clients), 1)
+        client = self.clients[0]
+        self.assertFalse(client.closed)
+        self.assertEqual(client.payloads(namespace=const.NS_RECEIVER, kind="STOP"), [])
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]["media"]
+                         ["contentId"].count("first%20video.mp4"), 1)
+        self.assertEqual(self.levels_of("diop: duplicate cast of first video.mp4 coalesced"),
+                         ["info"])
+        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING,
+                                           "file": "first video.mp4"})
+
+    def test_a_duplicate_of_the_active_cast_returns_immediately_without_a_stub_url(self):
+        manager = self.make_manager(prepare=self.duration_prepare(60.0))
+        path = self.path("first video.mp4")
+        first = manager.cast(path)
+        self.assertTrue(first["ok"])
+        self.assertIsNotNone(first["stub_url"])
+        client = self.clients[0]
+        started = time.monotonic()
+        self.assertEqual(manager.cast(path), {"ok": True})
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(len(self.clients), 1)
+        self.assertFalse(client.closed)
+        self.assertEqual(client.payloads(namespace=const.NS_RECEIVER, kind="STOP"), [])
+        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING,
+                                           "file": "first video.mp4"})
+        self.assertEqual(self.levels_of("diop: duplicate cast of first video.mp4 coalesced"),
+                         ["info"])
+
+    def test_a_duplicate_after_the_cast_ended_starts_a_new_cast(self):
+        manager = self.make_manager(prepare=self.duration_prepare(60.0))
+        path = self.path("first video.mp4")
+        first = manager.cast(path)
+        self.clients[0].emit({"type": "MEDIA_STATUS",
+                              "status": [{"mediaSessionId": 99, "playerState": "IDLE",
+                                          "idleReason": "FINISHED"}]})
+        self.assertTrue(wait_for(lambda: manager.status()["state"] == const.STATE_IDLE))
+        second = manager.cast(path)
+        self.assertTrue(second["ok"])
+        self.assertRegex(second["stub_url"],
+                         r"^http://127\.0\.0\.1:\d+/[0-9a-f]{32}/stub\.wav$")
+        self.assertNotEqual(second["stub_url"], first["stub_url"])
+        self.assertEqual(len(self.clients), 2)
+        self.assertEqual([line for line in self.logs if "coalesced" in line], [])
+        self.assertEqual(self.levels_of("diop: replacing the active cast with first video.mp4"),
+                         ["info"])
+        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING,
+                                           "file": "first video.mp4"})
+
+    def test_a_duplicate_of_a_cast_that_fails_gets_the_same_failure(self):
+        entered = threading.Event()
+        gate = threading.Event()
+        message = ("cannot cast first video.mp4: audio codec DTS is not supported by the TV and "
+                   "diop does not transcode (AAC, AC-3, E-AC-3, MP3, Opus, Vorbis and FLAC are)")
+        manager = self.make_manager(
+            prepare=self.gated_prepare(entered, gate, failing=message))
+        path = self.path("first video.mp4")
+        firsts = []
+        duplicates = []
+        first = self.cast_in_thread(manager, firsts, path)
+        self.assertTrue(entered.wait(3.0))
+        self.cast_in_thread(manager, duplicates, path)
+        self.assertTrue(wait_for(lambda: any("coalesced" in line for line in self.logs)))
+        gate.set()
+        first.join(5.0)
+        self.assertTrue(wait_for(lambda: len(duplicates) == 1))
+
+        self.assertEqual(firsts, [{"ok": False, "error": message}])
+        self.assertEqual(duplicates, [{"ok": False, "error": message}])
+        self.assertEqual(self.clients, [])
+        self.assertEqual(self.levels_of("diop: cast of first video.mp4 failed: " + message),
+                         ["error"])
+        self.assertEqual(manager.status(), {"state": const.STATE_IDLE, "file": None})
+
+    def test_a_cast_of_another_file_while_preparing_aborts_the_first_and_starts_the_second(self):
+        self.write_file("second.mp4")
+        entered = threading.Event()
+        gate = threading.Event()
+        manager = self.make_manager(prepare=self.gated_prepare(entered, gate))
+        first_path = self.path("first video.mp4")
+        firsts = []
+        first = self.cast_in_thread(manager, firsts, first_path)
+        self.assertTrue(entered.wait(3.0))
+        second = manager.cast(self.path("second.mp4"))
+        self.assertEqual(second, ok_result())
+        gate.set()
+        first.join(5.0)
+
+        self.assertEqual(len(firsts), 1)
+        self.assertFalse(firsts[0]["ok"])
+        self.assertIn("aborted", firsts[0]["error"])
+        self.assertEqual(len(self.clients), 1)
+        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING, "file": "second.mp4"})
+        self.assertEqual(self.levels_of("diop: replacing the active cast with second.mp4"),
+                         ["info"])
+        aborted = "diop: cast of first video.mp4 aborted: %s" % firsts[0]["error"]
+        self.assertEqual(self.levels_of(aborted), ["info"])
+        self.assertEqual([line for line in self.logs if "coalesced" in line], [])
+        self.assertEqual([line for line in self.logs
+                          if line.startswith("diop: serving the stub")], [])
+
+    def test_the_same_file_at_another_start_time_supersedes_the_preparing_cast(self):
+        entered = threading.Event()
+        gate = threading.Event()
+        manager = self.make_manager(prepare=self.gated_prepare(entered, gate))
+        path = self.path("first video.mp4")
+        firsts = []
+        first = self.cast_in_thread(manager, firsts, path)
+        self.assertTrue(entered.wait(3.0))
+        second = manager.cast(path, start_time=30.0)
+        self.assertTrue(second["ok"])
+        gate.set()
+        first.join(5.0)
+
+        self.assertEqual(len(firsts), 1)
+        self.assertIn("aborted", firsts[0]["error"])
+        self.assertEqual(len(self.clients), 1)
+        load = self.clients[0].payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]
+        self.assertEqual(load["currentTime"], 30.0)
+        self.assertEqual(self.levels_of("diop: replacing the active cast with first video.mp4"),
+                         ["info"])
 
 
 class StubPlayerTest(SessionCase):

@@ -43,7 +43,8 @@ code generation.
   service that owns the media server and the Cast session), `resources/settings.xml`,
   `resources/lib/`.
   - `resources/lib/const.py` — constants, Cast identifiers, timeouts, state names, the stub's
-    `STUB_*` names, plus shared payload helpers (`content_type_for`, `effective_player_state`).
+    `STUB_*` names, the `MIME_TYPES` table behind `LIBRARY_EXTENSIONS` and `content_type_for`, and
+    the shared payload helper `effective_player_state`.
   - `resources/lib/proto.py` — the `CastMessage` protobuf envelope, hand-rolled (stdlib only).
   - `resources/lib/cast.py` — `CastClient`: TLS socket, length-prefixed framing, `send`/`request`
     with request-id slots, reader and heartbeat threads, `on_status`/`on_disconnect` callbacks.
@@ -53,19 +54,21 @@ code generation.
     `data_size_for`, `SilenceStub` (`size`, `content_type`, `name`, `iter_range`), `StubError`,
     and the ~149 h `MAX_DATA_SIZE` clamp.
   - `resources/lib/session.py` — `CastSession` (the cast state machine, its stub server and the
-    Kodi mirror through its `kodi_player` seam) and `SessionManager` (one active session,
-    `kodi_event` forwarding).
-  - `resources/lib/format.py` — classification of a file for the receiver, the `ffprobe` /
-    `ffmpeg` invocations (probe, remux to a `faststart` MP4, `FormatError`), and the supported
+    Kodi mirror through its `kodi_player` seam) and `SessionManager` (one active cast: a duplicate
+    coalesces into it, another cast replaces it, `kodi_event` forwarding).
+  - `resources/lib/format.py` — classification of a file for the receiver (`classify`, `prepare`
+    returning the file as-is or raising `FormatError`), the `ffprobe` invocation, and the supported
     container/codec sets behind `const.LIBRARY_EXTENSIONS` and `const.MIME_TYPES`.
   - `resources/lib/control.py` — the service's loopback control server (`/cast`, `/stop`,
     `/status`) and the plugin's client helpers (`cast_url`, `cast_path`, `stop_cast`).
   - `resources/lib/library.py` — library listing, extension filter, file-name validation
     (`resolve_file`) and the cast-path gate (`resolve_path`).
-  - `resources/lib/kodi.py` — the only module that imports `xbmc*`; also the JSON-RPC helpers
-    behind the paths and the flip: `_jsonrpc`, `video_sources`, `cast_roots`, `listitem_target`,
-    `playing_target`, `stop_player`, `play_item`, `run_plugin`, and `KodiPlayerBridge` (Kodi's
-    `xbmc.Player` callbacks and `Player.PlayPause`/`Player.Stop` for the stub).
+  - `resources/lib/kodi.py` — the only module that imports `xbmc*`; the notifications and the
+    background progress dialog (`notify`, `BackgroundProgress`, `progress`), and the JSON-RPC
+    helpers behind the paths and the flip: `_jsonrpc`, `video_sources`, `cast_roots`,
+    `listitem_target`, `playing_target`, `stop_player`, `play_item`, `run_plugin`, and
+    `KodiPlayerBridge` (Kodi's `xbmc.Player` callbacks and `Player.PlayPause`/`Player.Stop` for the
+    stub).
   - Dependencies: `default.py` uses `kodi.py`, `control.py`, `library.py`, `const.py`; `context.py`
     uses `kodi.py`, `control.py`; `service.py` uses `kodi.py`, `control.py`, `session.py`;
     `session.py` uses `cast.py`, `media_server.py`, `library.py`, `format.py`, `stub.py`,
@@ -118,6 +121,11 @@ code generation.
   and the mirrored media `PLAY`/`PAUSE` in a `diop-cast-ctl` thread, both under `_mirror_lock`;
   teardown calls `kodi_player.stop(stub_url)` before closing the servers and clears `_stub_url`
   so late Kodi events are ignored.
+- **Casts coalesce or supersede.** `SessionManager` identifies a cast by `(path, start_time)`: a
+  duplicate of the ongoing cast waits for it and returns `{"ok": True}` with no `stub_url` (the
+  first call owns Kodi's stub player), while a cast of anything else stops the active session and
+  starts at once. The plugin wraps the blocking `/cast` request in a `kodi.progress(...)`
+  background dialog, which closes before the result notification.
 - **HTTP servers** (`MediaServer`, `ControlServer`): `ThreadingHTTPServer` bound on port 0 with
   `daemon_threads`, a per-instance handler subclass built with
   `type("Bound...Handler", (Base,), {...})`, `staticmethod(log)`, threads named `diop-media` /
@@ -125,7 +133,8 @@ code generation.
 - **Tests:** `unittest` only — no pytest, no mocking library. Hand-written fakes stand in for the
   network and Kodi (`FakeCastClient` and `FakeKodiPlayer` in `test_session.py`,
   `FakeSocket`/`FakeCastClient` in `test_cast.py`, the shared fake `xbmc*` modules installed in
-  `sys.modules` by `fake_xbmc.install()`, used by `test_default.py`, `test_kodi.py` and
+  `sys.modules` by `fake_xbmc.install()` (including `xbmcgui.DialogProgressBG`, which records the
+  dialogs and notifications in order), used by `test_default.py`, `test_kodi.py` and
   `test_context.py`, and `portability.symlink_or_skip()`, which creates a symlink or skips the
   test where the OS refuses (Windows without `SeCreateSymbolicLinkPrivilege`), used by
   `test_library.py`, `test_default.py` and `test_portability.py`). Each test module puts

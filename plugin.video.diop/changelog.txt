@@ -1,3 +1,17 @@
+v0.3.5
+- MKV files are cast as-is (`video/x-matroska`) straight from the library file through the Range
+  media server: the `ffmpeg` remux to a temp MP4 and its temp directory are gone, so a cast no
+  longer waits for a copy before the TV starts, and subtitles stay in the file for the receiver
+  to render or ignore.
+- One container-agnostic classification for every listed extension: an unsupported extension,
+  no video stream, a video codec outside H.264/HEVC/VP9/VP8/AV1, or audio with no
+  AAC/AC-3/E-AC-3/MP3/Opus/Vorbis/FLAC track (DTS-only or TrueHD-only) is refused naming the
+  codec; subtitle codecs are never refused, and a file `ffprobe` cannot inspect is cast as-is.
+- While `/cast` blocks, the plugin shows a "Preparing <name>…" background progress dialog
+  (`xbmcgui.DialogProgressBG`) that closes before the result notification.
+- Casting the same file again while it prepares, or while it is the active cast, joins that cast
+  instead of restarting it (no second receiver launch, no `loading -> stopping`); casting another
+  file replaces the active cast immediately. `/cast` now times out after 75 s instead of 600 s.
 v0.3.4
 - Merging a pull request to `main` now publishes the add-on: the Release workflow derives the
   version from `addon.xml`, creates and pushes the `vX.Y.Z` tag and deploys GitHub Pages, so no

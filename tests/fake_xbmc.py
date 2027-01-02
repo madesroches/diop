@@ -61,10 +61,32 @@ def install():
 
     xbmcgui = sys.modules.setdefault("xbmcgui", types.ModuleType("xbmcgui"))
     xbmcgui.notifications = []
+    xbmcgui.progress_dialogs = []
+    # Every dialog and notification in the order it happened.
+    xbmcgui.events = []
 
     class Dialog:
         def notification(self, heading, message, time=5000, **kwargs):
             xbmcgui.notifications.append((heading, message))
+            xbmcgui.events.append(("notification", heading, message))
+
+    class DialogProgressBG:
+        def __init__(self):
+            self.creates = []
+            self.closes = 0
+            self.finished = False
+            xbmcgui.progress_dialogs.append(self)
+
+        def create(self, heading, message):
+            self.creates.append((heading, message))
+            xbmcgui.events.append(("progress-create", heading, message))
+
+        def close(self):
+            self.closes += 1
+            xbmcgui.events.append(("progress-close",))
+
+        def isFinished(self):
+            return self.finished
 
     class InfoTag:
         def __init__(self):
@@ -110,6 +132,7 @@ def install():
             return self.art.get(key, "")
 
     xbmcgui.Dialog = Dialog
+    xbmcgui.DialogProgressBG = DialogProgressBG
     xbmcgui.ListItem = ListItem
 
     xbmcplugin = sys.modules.setdefault("xbmcplugin", types.ModuleType("xbmcplugin"))

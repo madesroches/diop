@@ -29,8 +29,10 @@ STOP_TIMEOUT = 5.0
 RECEIVER_STOP_TIMEOUT = 3.0
 # One media transport request (PLAY/PAUSE) mirrored onto the receiver.
 MEDIA_COMMAND_TIMEOUT = 5.0
-# /cast blocks while the file is remuxed and the LOAD is acknowledged.
-CAST_REQUEST_TIMEOUT = 600.0
+# /cast blocks while ffprobe classifies the file and the receiver launches and loads it:
+# ffprobe 15 s + connect 5-10 s + the previous cast stopping 8 s + launch 10 s + LOAD 15 s,
+# plus a failed start's receiver STOP 3 s.
+CAST_REQUEST_TIMEOUT = 75.0
 STOP_REQUEST_TIMEOUT = 10.0
 FFPROBE_TIMEOUT = 15.0
 
@@ -39,13 +41,15 @@ DEFAULT_DEVICE_HOST = "192.168.2.157"
 DEFAULT_DEVICE_NAME = "Salle de séjour"
 DEFAULT_FFMPEG = "ffmpeg"
 
-# Extensions the Default Media Receiver documents, plus .mov (an MP4-family guess).
+# The receiver-documented container types plus .mov (an MP4-family guess) and .mkv, which is
+# undocumented but was measured playing on the Streamer.
 MIME_TYPES = {
     ".mp4": "video/mp4",
     ".m4v": "video/mp4",
     ".webm": "video/webm",
     ".ts": "video/mp2t",
     ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
 }
 DEFAULT_CONTENT_TYPE = "application/octet-stream"
 
@@ -54,8 +58,8 @@ DEFAULT_CONTENT_TYPE = "application/octet-stream"
 STUB_SAMPLE_RATE = 8000
 STUB_CONTENT_TYPE = "audio/wav"
 STUB_NAME = "stub.wav"
-# Every extension the add-on lists and classifies: what it can cast as-is, plus .mkv (remuxed).
-LIBRARY_EXTENSIONS = frozenset(MIME_TYPES) | {".mkv"}
+# Every extension the add-on lists and classifies: what it can cast as-is.
+LIBRARY_EXTENSIONS = frozenset(MIME_TYPES)
 
 # Session states.
 STATE_IDLE = "idle"

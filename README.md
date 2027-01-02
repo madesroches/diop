@@ -10,7 +10,7 @@ directory, from a "Play on the living-room TV" context-menu item on any video fi
 add-on's one cast URL (`plugin://plugin.video.diop/?mode=cast&path=…`), which a keymap, Yatse or
 JSON-RPC `Player.Open` can drive; `mode=cast-current` casts what Kodi is playing at its position.
 MP4-family (MP4/M4V/MOV), WebM, MP2T and MKV files are cast as-is; the Streamer's Default Media
-Receiver plays MKV directly (HEVC/H.264 video, AAC/AC-3/E-AC-3/DTS audio, SRT/ASS/PGS/VobSub
+Receiver plays MKV directly (HEVC/H.264/VP9/VP8/AV1 video, AAC/AC-3/E-AC-3 audio, SRT/ASS/PGS/VobSub
 subtitle tracks), so no remux or copy runs on the library machine. Files the TV cannot play
 (other video codecs, DTS-only or TrueHD-only audio) are refused with a message naming the codec.
 While a cast runs Kodi keeps a silent stub player for the item — its title, art and duration — so

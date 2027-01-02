@@ -226,6 +226,8 @@ class _CastAttempt:
 - AFK: DTS stays refused — plain DTS decoding from a direct Matroska cast is unverified, so `SUPPORTED_AUDIO` keeps DTS out and a DTS-only MKV keeps the "audio codec DTS" refusal, with no change to the plan's codec sets.
 - AFK: The late-seek stall in `Green Room` (5640 s and 5696 s of 5701 s) gets no cue-index investigation, seek workaround or per-file special case; the file's DTS audio keeps it refused unless it also carries a supported audio track.
 - AFK: Both `cast-current` fixes are declined — a second flip while Kodi plays diop's own stub keeps today's outcome (the superseding rule stops the live cast, then the stub URL fails `library.resolve_path`), because both add design surface outside issue #32 and coalescing the stub URL would also require `_cast_current` to skip `stop_player`.
+- Implementation: `const.content_type_for()` takes a file name, not an extension (`os.path.splitext(".mkv")` reads a leading-dot name as a hidden file and returns the octet-stream default), so `tests/test_range_server.py` pins the MKV type with `content_type_for("film.mkv")` plus a `MediaServer` over `sample.MKV`.
+- Implementation: `CastSession.aborted()` returns the session's abort flag so `SessionManager` logs a superseded or stopped start at `info` (`diop: cast of <name> aborted: ...`) and every other start failure at `error`, without reading the session's private event.
 
 ## Documentation
 
