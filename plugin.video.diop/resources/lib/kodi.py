@@ -81,6 +81,7 @@ def settings():
         "device_name": device_name,
         "bind_host": bind_host,
         "ffmpeg_path": ffmpeg_path or const.DEFAULT_FFMPEG,
+        "upnp_bridge": addon.getSettingBool("upnp_bridge"),
     }
 
 

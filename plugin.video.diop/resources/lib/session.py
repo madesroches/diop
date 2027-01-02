@@ -8,12 +8,24 @@ import const
 import format
 import library
 import media_server
-import stub
 from cast import CastClient, CastError
+from stub import SilenceStub
 
 
 def _silent(message, level="info"):
     pass
+
+
+def _reported_duration(status):
+    """Return a MEDIA_STATUS entry's media.duration as a float, or None when it has none."""
+    media = status.get("media")
+    if not isinstance(media, dict):
+        return None
+    value = media.get("duration")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if value > 0 else None
 
 
 class CastSession:
@@ -35,6 +47,9 @@ class CastSession:
         self._resource_lock = threading.Lock()
         self._state = const.STATE_IDLE
         self._file = None
+        self._path = None
+        self._current_time = 0
+        self._duration = None
         self._client = None
         self._media_server = None
         self._stub_server = None
@@ -64,12 +79,17 @@ class CastSession:
         self._log_fn(message, level)
 
     def status(self):
-        """Return the state and the file name of this session."""
+        """Return the state, file name, real path and the receiver's last position and duration."""
         with self._lock:
-            return {"state": self._state, "file": self._file}
+            return {"state": self._state, "file": self._file, "path": self._path,
+                    "current_time": self._current_time, "duration": self._duration}
 
-    def start(self, path, title=None, start_time=0.0, duration=None):
-        """Cast path to the configured device; return the stub info or raise CastError."""
+    def start(self, path, title=None, start_time=0.0, duration=None, prepared=None, stub=True):
+        """Cast path to the configured device; return the stub info or raise CastError.
+
+        prepared is a format.Prepared the caller already classified (the renderer classifies in
+        its own Play so the two verdicts cannot disagree); stub=False starts no stub server.
+        """
         name = library.display_name(path)
         try:
             resolved = library.resolve_path(self._roots(), path)
@@ -79,12 +99,14 @@ class CastSession:
             raise CastError("cannot cast %s: %s" % (name, error))
         with self._lock:
             self._file = name
+            self._path = resolved
         self._log("diop: casting %s to %s%s" % (name, self.device_host,
                                                 ", resuming at %ss" % start_time
                                                 if start_time > 0 else ""))
         self._set_state(const.STATE_CONNECTING)
         try:
-            result = self._run_start(resolved, name, title, start_time, duration)
+            result = self._run_start(resolved, name, title, start_time, duration,
+                                     prepared=prepared, stub=stub)
         except CastError as error:
             self._handle_start_failure(str(error))
             raise
@@ -94,11 +116,12 @@ class CastSession:
             raise CastError(message)
         return result
 
-    def _run_start(self, path, name, title, start_time, duration):
-        try:
-            prepared = self._prepare(path, ffmpeg=self._ffmpeg, log=self._log_fn)
-        except format.FormatError as error:
-            raise CastError(str(error))
+    def _run_start(self, path, name, title, start_time, duration, prepared=None, stub=True):
+        if prepared is None:
+            try:
+                prepared = self._prepare(path, ffmpeg=self._ffmpeg, log=self._log_fn)
+            except format.FormatError as error:
+                raise CastError(str(error))
         self._check_abort()
         content_type = prepared.content_type
         lan_ip = media_server.resolve_lan_ip(self.bind_host, self.device_host)
@@ -112,9 +135,9 @@ class CastSession:
 
         # The stub's duration comes from ffprobe first, the caller's listitem second: without
         # either the cast keeps no Kodi player.
-        stub_duration = prepared.duration if prepared.duration is not None else duration
-        if stub_duration is not None:
-            stub_server = media_server.MediaServer(stub.SilenceStub(stub_duration, log=self._log_fn),
+        known_duration = prepared.duration if prepared.duration is not None else duration
+        if stub and known_duration is not None:
+            stub_server = media_server.MediaServer(SilenceStub(known_duration, log=self._log_fn),
                                                    "127.0.0.1", log=self._log_fn)
             with self._resource_lock:
                 self._stub_server = stub_server
@@ -122,9 +145,9 @@ class CastSession:
             stub_url = "http://127.0.0.1:%d%s" % (stub_server.port, stub_server.url_path)
             with self._lock:
                 self._stub_url = stub_url
-            self._log("diop: serving the stub for %s at %s (%.1fs)" % (name, stub_url, stub_duration))
-        else:
-            stub_duration = None
+            self._log("diop: serving the stub for %s at %s (%.1fs)"
+                      % (name, stub_url, known_duration))
+        elif stub:
             self._log("diop: no stub player for %s: its duration is unknown" % name)
 
         self._check_abort()
@@ -183,7 +206,7 @@ class CastSession:
         self._media_session_id = media_session_id
         self._log("diop: cast loaded mediaSessionId=%s" % media_session_id)
         self._check_abort()
-        return {"stub_url": self._stub_url, "duration": stub_duration}
+        return {"stub_url": self._stub_url, "duration": known_duration}
 
     def _handle_start_failure(self, message):
         if self._abort_event.is_set():
@@ -383,8 +406,12 @@ class CastSession:
         reported_state = status.get("playerState")
         player_state = const.effective_player_state(status)
         current_time = status.get("currentTime") or 0
+        duration = _reported_duration(status)
         with self._lock:
             state = self._state
+            self._current_time = current_time
+            if duration is not None:
+                self._duration = duration
         if player_state != reported_state:
             self._log("diop: ignoring media IDLE: extendedStatus playerState=%s" % player_state)
         if player_state == "IDLE":
@@ -465,22 +492,42 @@ class CastSession:
 
     def _send_media_command(self, kind):
         """Send one media transport request off the Kodi thread, under the mirror lock."""
+        if self._client is None or not self._transport_id or self._media_session_id is None:
+            return
+
+        def send():
+            try:
+                self._transport_request(kind)
+            except Exception as error:
+                self._log("diop: media %s failed: %s" % (kind, error), "warning")
+
+        threading.Thread(target=send, name="diop-cast-ctl", daemon=True).start()
+
+    # Transport surface (the UPnP renderer's player face) ------------------------
+
+    def pause(self):
+        """Pause the active cast; raise CastError when there is no media session."""
+        self._transport_request("PAUSE")
+
+    def resume(self):
+        """Resume the active cast; raise CastError when there is no media session."""
+        self._transport_request("PLAY")
+
+    def seek(self, seconds):
+        """Seek the active cast to seconds; raise CastError when there is no media session."""
+        self._transport_request("SEEK", currentTime=float(seconds))
+
+    def _transport_request(self, kind, **extra):
+        """Send one media transport request under the mirror lock, or raise CastError."""
         client = self._client
         transport_id = self._transport_id
         media_session_id = self._media_session_id
         if client is None or not transport_id or media_session_id is None:
-            return
-
-        def send():
-            with self._mirror_lock:
-                try:
-                    client.request(transport_id, const.NS_MEDIA,
-                                   {"type": kind, "mediaSessionId": media_session_id},
-                                   const.MEDIA_COMMAND_TIMEOUT)
-                except Exception as error:
-                    self._log("diop: media %s failed: %s" % (kind, error), "warning")
-
-        threading.Thread(target=send, name="diop-cast-ctl", daemon=True).start()
+            raise CastError("%s failed: there is no media session" % kind)
+        payload = {"type": kind, "mediaSessionId": media_session_id}
+        payload.update(extra)
+        with self._mirror_lock:
+            client.request(transport_id, const.NS_MEDIA, payload, const.MEDIA_COMMAND_TIMEOUT)
 
     # Timing -------------------------------------------------------------------
 
@@ -552,7 +599,7 @@ class SessionManager:
         self._lock = threading.Lock()
         self._active = None
 
-    def cast(self, path, title=None, start_time=0.0, duration=None):
+    def cast(self, path, title=None, start_time=0.0, duration=None, prepared=None, stub=True):
         """Cast path at start_time, coalescing a duplicate or replacing the active cast."""
         name = library.display_name(path)
         identity = (path, start_time)
@@ -580,7 +627,8 @@ class SessionManager:
                 previous.session.stop()
             except Exception as error:
                 self._log_fn("diop: stopping the previous cast failed: %s" % error, "warning")
-        return self._run_attempt(attempt, name, path, title, start_time, duration)
+        return self._run_attempt(attempt, name, path, title, start_time, duration,
+                                 prepared=prepared, stub=stub)
 
     def _ongoing(self, attempt):
         """True while attempt is starting or its session is not finished (caller holds _lock)."""
@@ -598,12 +646,13 @@ class SessionManager:
             return dict(result)
         return {"ok": True}
 
-    def _run_attempt(self, attempt, name, path, title, start_time, duration):
+    def _run_attempt(self, attempt, name, path, title, start_time, duration, prepared=None,
+                     stub=True):
         error_message = None
         outcome = None
         try:
             outcome = attempt.session.start(path, title=title, start_time=start_time,
-                                            duration=duration)
+                                            duration=duration, prepared=prepared, stub=stub)
         except Exception as error:
             error_message = str(error)
         if error_message is None:
@@ -649,11 +698,36 @@ class SessionManager:
             return {"ok": False, "error": str(error)}
         return {"ok": True}
 
-    def status(self):
-        """Return the state and file of the active cast."""
+    def pause(self):
+        """Pause the active cast, if any; return {"ok": bool, "error"?: str}."""
+        return self._transport("pause")
+
+    def resume(self):
+        """Resume the active cast, if any; return {"ok": bool, "error"?: str}."""
+        return self._transport("resume")
+
+    def seek(self, seconds):
+        """Seek the active cast to seconds; return {"ok": bool, "error"?: str}."""
+        return self._transport("seek", seconds)
+
+    def _transport(self, method, *args):
+        """Forward one transport call to the active session, turning a failure into a reply."""
         session = self._active_session()
         if session is None:
-            return {"state": const.STATE_IDLE, "file": None}
+            return {"ok": False, "error": "there is no active cast"}
+        try:
+            getattr(session, method)(*args)
+        except Exception as error:
+            self._log_fn("diop: %s failed: %s" % (method, error), "error")
+            return {"ok": False, "error": str(error)}
+        return {"ok": True}
+
+    def status(self):
+        """Return the state, file, path, position and duration of the active cast."""
+        session = self._active_session()
+        if session is None:
+            return {"state": const.STATE_IDLE, "file": None, "path": None, "current_time": 0,
+                    "duration": None}
         return session.status()
 
     def _active_session(self):

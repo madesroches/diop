@@ -72,6 +72,33 @@ STATE_PAUSED = "paused"
 STATE_STOPPING = "stopping"
 STATE_FAILED = "failed"
 
+# The UPnP MediaRenderer bridge: a fixed friendly name because the user writes it into
+# playercorefactory.xml, and the device and service identities Kodi's UPnP controller discovers.
+RENDERER_FRIENDLY_NAME = "Diop (living-room TV)"
+RENDERER_DEVICE_TYPE = "urn:schemas-upnp-org:device:MediaRenderer:1"
+RENDERER_SERVICE_TYPES = {
+    "AVTransport": "urn:schemas-upnp-org:service:AVTransport:1",
+    "ConnectionManager": "urn:schemas-upnp-org:service:ConnectionManager:1",
+    "RenderingControl": "urn:schemas-upnp-org:service:RenderingControl:1",
+}
+RENDERER_SERVICE_IDS = {
+    "AVTransport": "urn:upnp-org:serviceId:AVTransport",
+    "ConnectionManager": "urn:upnp-org:serviceId:ConnectionManager",
+    "RenderingControl": "urn:upnp-org:serviceId:RenderingControl",
+}
+# GENA subscription lifetime in seconds; also the CACHE-CONTROL max-age of ssdp:alive.
+RENDERER_SUBSCRIPTION_TIMEOUT = 1800
+RENDERER_ALIVE_INTERVAL = 20.0
+RENDERER_POLL_INTERVAL = 0.5
+# What the renderer's ConnectionManager advertises as SinkProtocolInfo: the wildcard entry (the
+# 4th field * is what Platinum's ProtocolInfo match needs to match Kodi's DLNA.ORG_PN resource)
+# plus one entry per media type the add-on serves and the audio types the receiver documents.
+RENDERER_SINK_PROTOCOL_INFO = ",".join(
+    ["http-get:*:*:*"]
+    + ["http-get:*:%s:*" % content_type
+       for content_type in sorted(set(MIME_TYPES.values()) | {"audio/mpeg", "audio/wav"})]
+)
+
 # CONNECT payloads sent to receiver-0 and to the app transport.
 CONNECT_PAYLOAD = {
     "type": "CONNECT",

@@ -412,6 +412,13 @@ the thread.
   before a cast, in `SessionManager.status()`'s no-cast answer too) and `Play`'s resume condition
   compares `status()["path"] == path` instead of the base name, so a paused cast of a same-named
   file in another folder or source is cast, not resumed.
+- Implementation: the `CurrentURI` basename fallback in `SetAVTransportURI` only reads a name from
+  an `http`/`https` URI or a plain path; any other scheme (`escape://`, `file://`) names no library
+  file and gets fault `716`, which is what the plan's test list asks for — a bare last-segment
+  decode would have turned `escape://film.mp4` into the library file `film.mp4`.
+- Implementation: `Play`'s resume branch maps a `manager.resume()` reply carrying `ok: False` to
+  fault `701` (log, `notify`, `ERROR_OCCURED`) the way `Pause`/`Stop`/`Seek` do, instead of
+  answering `{}` and leaving Kodi on `PAUSED_PLAYBACK` for a resume that never happened.
 
 ## Documentation
 

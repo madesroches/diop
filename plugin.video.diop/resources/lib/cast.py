@@ -19,6 +19,7 @@ EXPECTED_REPLIES = {
     (const.NS_MEDIA, "STOP"): ("MEDIA_STATUS",),
     (const.NS_MEDIA, "PLAY"): ("MEDIA_STATUS",),
     (const.NS_MEDIA, "PAUSE"): ("MEDIA_STATUS",),
+    (const.NS_MEDIA, "SEEK"): ("MEDIA_STATUS",),
     (const.NS_RECEIVER, "STOP"): ("RECEIVER_STATUS",),
 }
 
