@@ -12,9 +12,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 "plugin.video.diop", "resources", "lib"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import const
 import format
+import portability  # noqa: E402
 import upnp
 from renderer import MediaRenderer, RendererServer
 
@@ -458,6 +460,22 @@ class PlayTest(RendererCase):
         error = self.fault(self.play, renderer)
         self.assertEqual(error.code, 701)
         self.assertEqual(self.notifies, ["there is no media session"])
+
+    def test_play_resumes_a_paused_cast_loaded_through_a_symlinked_library_dir(self):
+        link = os.path.join(self.other_root, "library")
+        portability.symlink_or_skip(self.tmpdir, link)
+        renderer = MediaRenderer(self.manager, link, roots=lambda: [link],
+                                 ffmpeg="ffmpeg", notify=self.notifies.append,
+                                 log=lambda message, level="info": self.logs.append((message, level)),
+                                 monotonic=self.clock)
+        self.renderers.append(renderer)
+        self.addCleanup(renderer.stop)
+        # No DIDL metadata: the file is only named by the CurrentURI basename.
+        self.load(renderer, "http://192.168.2.142:2004/%25/abc/film.mp4")
+        self.manager.set_status(state=const.STATE_PAUSED, file="film.mp4",
+                                path=self.real("film.mp4"), duration=60.0)
+        self.assertEqual(self.play(renderer), {})
+        self.assertEqual(self.manager.kinds(), ["resume"])
 
 
 class DerivedStateTest(RendererCase):
@@ -1011,16 +1029,22 @@ class RendererServerTest(RendererCase):
         self.assertIn("unsupported file type", self.notifies[0])
 
     def test_an_unknown_service_or_path_is_404_and_another_method_is_405(self):
-        for method, path in (("GET", "/nope"), ("GET", "/ctrl/AVTransport"),
-                             ("GET", "/scpd/Bogus.xml"), ("POST", "/ctrl/Bogus"),
-                             ("SUBSCRIBE", "/evt/Bogus"), ("GET", "/evt/AVTransport")):
+        for method, path in (("GET", "/nope"), ("GET", "/scpd/Bogus.xml"),
+                             ("POST", "/ctrl/Bogus"), ("SUBSCRIBE", "/evt/Bogus")):
             with self.subTest(method=method, path=path):
                 response, _ = self.request(method, path)
                 self.assertEqual(response.status, 404)
-        response, _ = self.request("PUT", "/ctrl/AVTransport", body=b"")
-        self.assertEqual(response.status, 405)
-        response, _ = self.request("PUT", "/evt/AVTransport", body=b"")
-        self.assertEqual(response.status, 405)
+        for method, path, allow in (("GET", "/ctrl/AVTransport", "POST"),
+                                    ("HEAD", "/ctrl/AVTransport", "POST"),
+                                    ("GET", "/evt/AVTransport", "SUBSCRIBE, UNSUBSCRIBE"),
+                                    ("HEAD", "/evt/AVTransport", "SUBSCRIBE, UNSUBSCRIBE"),
+                                    ("PUT", "/ctrl/AVTransport", None),
+                                    ("PUT", "/evt/AVTransport", None)):
+            with self.subTest(method=method, path=path):
+                response, _ = self.request(method, path, body=b"" if method == "PUT" else None)
+                self.assertEqual(response.status, 405)
+                if allow is not None:
+                    self.assertEqual(response.getheader("Allow"), allow)
 
     def test_an_unknown_action_or_a_mismatched_service_answers_a_fault(self):
         response, body = self.soap("AVTransport", "Bogus")

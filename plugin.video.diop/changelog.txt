@@ -1,4 +1,4 @@
-v0.3.7
+v0.3.6
 - Optional UPnP renderer bridge (`upnp_bridge` setting, off by default): the service also runs a
   minimal UPnP MediaRenderer, "Diop (living-room TV)", that Kodi's UPnP controller discovers as a
   remote player (`playercorefactory.xml` rule or "Play using..."), so a cast gives Kodi a real
@@ -9,8 +9,6 @@ v0.3.7
 - Seek is mirrored to the receiver (media `SEEK`), and `/status` plus `CastSession.status()` now
   also carry the cast's real path, position and duration; `CastSession` and `SessionManager` gain
   `pause()`, `resume()` and `seek()`, and a cast can be started without the stub stream.
-v0.3.6
-- Version bump only: no user-visible change.
 v0.3.5
 - MKV files are cast as-is (`video/x-matroska`) straight from the library file through the Range
   media server: the `ffmpeg` remux to a temp MP4 and its temp directory are gone, so a cast no

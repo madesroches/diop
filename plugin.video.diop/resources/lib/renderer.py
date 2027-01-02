@@ -5,6 +5,7 @@ import binascii
 import http.client
 import math
 import os
+import queue
 import re
 import threading
 import time
@@ -143,7 +144,7 @@ def _error_text(result):
 
 
 class _Subscriber:
-    """One GENA subscription: its SID, service, callback URL, next SEQ and expiry."""
+    """One GENA subscription: its SID, service, callback URL, next SEQ, queue and expiry."""
 
     def __init__(self, sid, service, callback, expires):
         self.sid = sid
@@ -151,6 +152,7 @@ class _Subscriber:
         self.callback = callback
         self.expires = expires
         self.next_seq = 0
+        self.events = queue.Queue()
 
 
 class MediaRenderer:
@@ -241,7 +243,7 @@ class MediaRenderer:
         self._thread.start()
 
     def stop(self):
-        """Stop the watch thread."""
+        """Stop the watch thread and the GENA notify workers."""
         if self._stopped:
             return
         self._stopped = True
@@ -250,6 +252,11 @@ class MediaRenderer:
         self._thread = None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+        with self._lock:
+            subscribers = list(self._subscribers.values())
+            self._subscribers.clear()
+        for subscriber in subscribers:
+            subscriber.events.put(None)
 
     def _watch(self):
         while not self._stop_event.wait(const.RENDERER_POLL_INTERVAL):
@@ -445,7 +452,9 @@ class MediaRenderer:
         name = uri_basename(uri)
         if name:
             try:
-                return library.resolve_file(self._library_dir, name)
+                # Canonicalise the same way resolve_path does: the session stores the real path,
+                # and Play's resume check compares it against this path.
+                return os.path.realpath(library.resolve_file(self._library_dir, name))
             except ValueError as error:
                 self._log("diop: renderer cannot cast %r: %s" % (name, error), "debug")
         return None
@@ -649,6 +658,8 @@ class MediaRenderer:
         subscriber = _Subscriber(sid, service, callback, expires)
         with self._lock:
             self._subscribers[sid] = subscriber
+        threading.Thread(target=self._notify_worker, args=(subscriber,),
+                         name="diop-gena", daemon=True).start()
         self._refresh()
         self._notify_subscriber(subscriber, self.properties_for(service))
         return sid
@@ -665,7 +676,11 @@ class MediaRenderer:
     def unsubscribe(self, sid):
         """Drop one subscription; return True when it was known."""
         with self._lock:
-            return self._subscribers.pop(sid, None) is not None
+            subscriber = self._subscribers.pop(sid, None)
+        if subscriber is None:
+            return False
+        subscriber.events.put(None)
+        return True
 
     def notify_subscribers(self, service):
         """Post the service's evented properties to every subscriber of that service."""
@@ -683,22 +698,37 @@ class MediaRenderer:
                 return
             seq = subscriber.next_seq
             subscriber.next_seq = 1 if seq >= 0xFFFFFFFF else seq + 1
-        threading.Thread(target=self._send_notify, args=(subscriber, seq, properties),
-                         name="diop-gena", daemon=True).start()
+            # Queued under the lock, so the queue order is the SEQ order.
+            subscriber.events.put((seq, properties))
+
+    def _notify_worker(self, subscriber):
+        """Post subscriber's queued NOTIFYs one at a time, so SEQ order equals send order."""
+        while True:
+            item = subscriber.events.get()
+            if item is None:
+                return
+            seq, properties = item
+            if not self._send_notify(subscriber, seq, properties):
+                return
 
     def _send_notify(self, subscriber, seq, properties):
+        """Post one NOTIFY; return False when the subscriber was dropped."""
         if self._monotonic() >= subscriber.expires:
             self._drop_subscriber(subscriber.sid)
-            return
+            return False
         try:
             _post_notify(subscriber.callback, subscriber.sid, seq, upnp.property_set(properties))
         except Exception as error:
             self._log("diop: renderer GENA notify failed: %s" % error, "warning")
             self._drop_subscriber(subscriber.sid)
+            return False
+        return True
 
     def _drop_subscriber(self, sid):
         with self._lock:
-            self._subscribers.pop(sid, None)
+            subscriber = self._subscribers.pop(sid, None)
+        if subscriber is not None:
+            subscriber.events.put(None)
 
 
 def _post_notify(callback, sid, seq, body):
@@ -838,6 +868,9 @@ class RendererHandler(BaseHTTPRequestHandler):
 
     def _serve_document(self, send_body):
         path = _request_path(self.path)
+        if path.startswith("/ctrl/") or path.startswith("/evt/"):
+            self._method_not_allowed()
+            return
         if path == "/dd.xml":
             self._send_xml(200, upnp.device_description(self.udn), send_body=send_body)
             return

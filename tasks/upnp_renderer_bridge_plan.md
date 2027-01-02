@@ -138,7 +138,8 @@ arguments and `GetCurrentConnectionInfo` takes `ConnectionID` 0.
 GENA notify: `NOTIFY <callback path> HTTP/1.1` with `HOST`, `CONTENT-TYPE: text/xml;
 charset="utf-8"`, `CONTENT-LENGTH`, `NT: upnp:event`, `NTS: upnp:propchange`, `SID`, `SEQ`
 (0 for the initial one, then incrementing, wrapping past 2^32-1 to 1) and a `<e:propertyset>` body
-with one `<e:property>` per evented variable. Sends happen on a short-lived thread (`diop-gena`);
+with one `<e:property>` per evented variable. Sends for one subscriber are queued and posted in
+order from that subscriber's own worker thread (`diop-gena`), so `SEQ` order is send order;
 a failed send drops the subscriber, and a subscription older than its `TIMEOUT` is dropped on the
 next notify. Kodi's `CALLBACK` URL path is `/<uuid>/urn:upnp-org:serviceId:<Service>` — it is
 opaque to us, posted exactly as given.
