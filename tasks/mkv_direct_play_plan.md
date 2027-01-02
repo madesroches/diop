@@ -55,8 +55,9 @@ active cast immediately.
 ### 1. Cast MKV as-is; drop the remux path
 
 - `const.py`: `MIME_TYPES[".mkv"] = "video/x-matroska"`, `LIBRARY_EXTENSIONS = frozenset(MIME_TYPES)`,
-  `CAST_REQUEST_TIMEOUT` back to `60.0` (ffprobe 15 s + launch 10 s + load 15 s; the 600 s was for
-  the remux). `content_type_for(".mkv")` becomes `video/x-matroska` (honest even though the
+  `CAST_REQUEST_TIMEOUT = 75.0` (ffprobe 15 s + connect 5-10 s + previous-session stop 8 s + launch
+  10 s + load 15 s = 53-58 s, plus a failed start's receiver STOP 3 s; the 600 s was for the
+  remux). `content_type_for(".mkv")` becomes `video/x-matroska` (honest even though the
   receiver ignores the content type; `tools/cast_probe.py`'s default picks it up too).
 - `format.py`: one container-agnostic `classify`:
   - extension outside `const.LIBRARY_EXTENSIONS` → refuse "unsupported file type".
@@ -83,7 +84,6 @@ active cast immediately.
   the library MKV itself, with Range, exactly like an MP4.
 - `ffmpeg_path` setting stays (it names the `ffmpeg` executable so `ffprobe` can be taken from its
   directory; ffmpeg itself is no longer run); its label and the README wording are updated.
-  `tools/cast_probe.py`'s `--content-type` help text drops the "MKV has no mime" claim.
 
 ### 2. Feedback during preparation (`default.py`, `kodi.py`)
 
@@ -143,27 +143,29 @@ class _CastAttempt:
   immediately; the old caller gets the usual `cast aborted` failure) and starts its own. Logs
   `info` `diop: replacing the active cast with <name>`. A finished (`idle`) active attempt is
   replaced the same way so re-casting a finished film starts fresh.
-- **Completion** — after `session.start()` returns, take `_lock`: if `self._active is not attempt`
-  the cast was superseded/stopped while finishing, so record `{"ok": False, "error": "cast
+- **Completion (success)** — after `session.start()` returns, take `_lock`: if `self._active is not
+  attempt` the cast was superseded/stopped while finishing, so record `{"ok": False, "error": "cast
   aborted"}` instead of a stub URL whose server is closed; else record `{"ok": True, "stub_url":
-  ..., "duration": ...}`. Clear `_active` only if it is still `attempt`; always set
-  `attempt.result` and `attempt.done` under the lock.
+  ..., "duration": ...}` and leave `_active` holding `attempt`, which is still the active cast.
+  Always set `attempt.result` and `attempt.done` under the lock.
+- **Completion (failure)** — when `session.start()` raises, take `_lock`: record `{"ok": False,
+  "error": str(error)}`, set `attempt.result` and `attempt.done` so a coalesced duplicate gets the
+  failure reply, and clear `_active` only if it is still `attempt`. Log `error` `diop: cast of
+  <name> failed: <error>`.
 - `status()`, `kodi_event()` and `stop()` read `_active.session`; `stop()` sets `_active = None`
   and stops the session once, as before.
-
-### 4. Why not stream or cache the remux
-
-Direct playback needs neither. The streaming experiment (fMP4 over a growing chunked response,
-HLS, progressive TS) lost known duration, Range/seek and quiet status, and stalled on the real
-film; a cache only hides a remux that no longer runs. Both are recorded in `docs/cast-notes.md` →
-"Can the remux be streamed?".
 
 ## Implementation Steps
 
 1. `plugin.video.diop/resources/lib/const.py`: add `.mkv` to `MIME_TYPES`, simplify
-   `LIBRARY_EXTENSIONS`, set `CAST_REQUEST_TIMEOUT = 60.0`.
+   `LIBRARY_EXTENSIONS`, set `CAST_REQUEST_TIMEOUT = 75.0`; rewrite the two comments that still
+   mention the remux — `:32` ("/cast blocks while the file is remuxed and the LOAD is
+   acknowledged") and `:57` ("Every extension the add-on lists and classifies: what it can cast
+   as-is, plus .mkv (remuxed)").
 2. `plugin.video.diop/resources/lib/format.py`: rewrite `Plan`/`Prepared`, `classify` and
-   `prepare`; delete the remux path and its unused imports/constants.
+   `prepare`; delete the remux path and its unused imports/constants; rewrite the module docstring
+   (`:1`, "remux an MKV to MP4 with ffmpeg") and `FormatError`'s docstring (`:67`, "cannot be
+   classified, probed or remuxed") to drop the remux wording.
 3. `plugin.video.diop/resources/lib/session.py`: adapt `_run_start`, drop `_temp_dir` and the
    rmtree, add `_CastAttempt` and the coalescing/superseding `SessionManager`.
 4. `plugin.video.diop/resources/lib/kodi.py` + `plugin.video.diop/default.py`: the background
@@ -228,7 +230,10 @@ film; a cache only hides a remux that no longer runs. Both are recorded in `docs
 - During implementation: `AGENTS.md` layout/conventions for the changed code (`format.py`
   classification only, `const.py` MIME type/timeout, `kodi.py` progress helper, session tests),
   `plugin.video.diop/addon.xml` `version` (`0.3.5`) and `plugin.video.diop/changelog.txt`
-  `v0.3.5`.
+  `v0.3.5`; and the codec lists in `README.md`'s status paragraph (`:12-15`) and
+  `plugin.video.diop/addon.xml`'s `<description>`, which still name DTS as playable audio and only
+  "HEVC/H.264 video" — drop DTS from the playable audio list and make the video list
+  "HEVC/H.264/VP9/VP8/AV1 video".
 
 ## Testing Strategy
 
