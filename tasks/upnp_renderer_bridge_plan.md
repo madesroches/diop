@@ -85,8 +85,8 @@ service types, `RENDERER_SUBSCRIPTION_TIMEOUT = 1800`, `RENDERER_ALIVE_INTERVAL 
   `http://<lan_ip>:<port>/dd.xml`, and the 20 s `ssdp:alive` re-announces the current port.
 - The SSDP socket binds `("", 1900)` with `SO_REUSEADDR` (and `SO_REUSEPORT` where present) so it
   shares the port with Kodi's own UPnP server, joins `239.255.255.250` on the LAN interface and
-  sets `IP_MULTICAST_IF` to `<lan_ip>` for its sends — otherwise the announce leaves through the
-  wrong interface (the spike saw Kodi's URI name the WSL vEthernet address `172.24.80.1`).
+  sets `IP_MULTICAST_IF` to `<lan_ip>` for its sends (Kodi's `CurrentURI` can name the WSL
+  vEthernet address `172.24.80.1`, which is why `CurrentURI` is only mined for the file name).
 
 ### SSDP (`ssdp.py`)
 
@@ -99,7 +99,8 @@ service types, `RENDERER_SUBSCRIPTION_TIMEOUT = 1800`, `RENDERER_ALIVE_INTERVAL 
   and no `LOCATION`/`CACHE-CONTROL`.
 - `search_replies(uuid, location, st, max_age)` → the unicast `HTTP/1.1 200 OK` replies for one
   `M-SEARCH`: an empty list when `st` is not one of the device's NTs and not `ssdp:all`, one reply
-  otherwise (six for `ssdp:all`), each echoing the requested `ST` and the matching `USN`.
+  with `ST` = that NT and its matching `USN` when it is one of them, and for `ssdp:all` six replies,
+  one per NT, each carrying that NT as its `ST` and its own `USN`.
 - `SsdpResponder(uuid, location, lan_ip, log=None)`: `start()` (join group, send alive, thread
   `diop-ssdp`), `stop()` (byebye, close socket, join). The loop parses each datagram as text,
   answers `M-SEARCH` requests (method and `MAN: "ssdp:discover"`) and sends alive every
@@ -141,16 +142,16 @@ opaque to us, posted exactly as given.
 State under one lock: `uri`, `metadata`, `path` (the resolved local file), `title`, `duration`
 (from classification), `transport` (the last reported UPnP state), `started` (whether `Play`
 began playback for the loaded URI), `error` (the `TransportStatus` flag: `OK` /
-`ERROR_OCCURED`), `speed`, `volume`, `mute`, and the subscriber table.
+`ERROR_OCCURED`), `volume`, `mute`, and the subscriber table.
 
 `SetAVTransportURI(CurrentURI, CurrentURIMetaData)`:
 
 1. Reset `error` to `OK` and remember `uri`/`metadata`/`title` — the spike's pitfall: a
    `TransportStatus` left at `ERROR_OCCURED` makes the next `PlayFile` fail in `GetTransportInfo`.
-2. Drop the previous cast's state: clear `path`/`duration`, clear `started`, and reset
-   `transport` to `NO_MEDIA_PRESENT` (the derived-state table's "URI loaded, no playback started
-   yet" row). The cast itself keeps running: Kodi always follows with `Play`, which supersedes
-   the active cast through `SessionManager`.
+2. Drop the previous cast's state: clear `path`/`duration` and clear `started` (the derived-state
+   table then reports `NO_MEDIA_PRESENT` for its "URI loaded, no playback started yet" row). The
+   cast itself keeps running: Kodi always follows with `Play`, which supersedes the active cast
+   through `SessionManager`.
 3. Resolve the file: from the DIDL `<item id>` (base64 of the local path) through
    `library.resolve_path(roots, path)`, else from the percent-decoded last path segment of
    `CurrentURI` through `library.resolve_file(library_dir, name)`. `CurrentURI` points at Kodi's
@@ -158,16 +159,19 @@ began playback for the loaded URI), `error` (the `TransportStatus` flag: `OK` /
    Unresolvable → fault `716` Resource not found.
 
 `Play(Speed)`: `Speed` outside `1`/`1/1` → fault `717`. No resolved `path` → fault `701`
-Transition not available. If the active cast is this path and paused → `manager.resume()`, answer
-at once (the spike's second pitfall: a second cast closes the live one). Otherwise classify with
+Transition not available. If the active cast is this file and paused — `manager.status()["file"]`
+equals `library.display_name(path)` and its `state` is `paused` (`status()` carries no path, so
+same-basename files in different directories compare equal) — → `manager.resume()`, answer at
+once (the spike's second pitfall: a second cast closes the live one). Otherwise classify with
 `format.classify(path, ffmpeg=self._ffmpeg)` right here: `REFUSE` → call `notify(plan.reason)`
-beside the log line and fault `701`, which is the measured path that makes Kodi show "Playback
-failed" beside diop's notification naming the codec.
+beside the log line, set `error = ERROR_OCCURED` and fault `701`, which is the measured path that
+makes Kodi show "Playback failed" beside diop's notification naming the codec.
 An accepted plan sets `started` and starts the cast on a `diop-renderer-cast` thread —
 `manager.cast(path, title=title, start_time=0.0, duration=plan.duration, prepared=plan,
 stub=False)` — and answers `{}` at once; `GetTransportInfo` reports `TRANSITIONING` until the
 session reaches `playing`. A cast that fails later logs the error, calls `notify(message)` and
-sets `transport = STOPPED` + `error = ERROR_OCCURED` so Kodi's wait ends.
+sets `error = ERROR_OCCURED` (the derived table reports `STOPPED` from the session's `failed`
+state) so Kodi's wait ends.
 
 `Pause` answers `{}` after `manager.pause()`, and `PAUSED_PLAYBACK` comes from the derived table
 once the session state reaches `paused`. `Stop` answers `{}` after `manager.stop()` (Kodi sends
@@ -196,7 +200,8 @@ watch tick):
 
 The `started` flag (`Play` sets it for the loaded URI, `SetAVTransportURI` clears it) is what
 separates the second row from `STOPPED` when a previous cast is still running or the session
-rests at `idle`.
+rests at `idle`. `GetTransportInfo` answers `CurrentTransportState` from this table,
+`CurrentTransportStatus` `OK` or `ERROR_OCCURED` from `error`, and `CurrentSpeed` `1`.
 
 `GetPositionInfo` answers `Track` 1, `TrackDuration` (the session's duration, else the
 classification's, `H:MM:SS`), `TrackMetaData` and `TrackURI` echoed back (Kodi's `FollowQueue`
@@ -211,8 +216,9 @@ matches Kodi's `DLNA.ORG_PN=…` resource against. `GetCurrentConnectionIDs` →
 `GetCurrentConnectionInfo` → `RcsID 0`, `AVTransportID 0`, `ProtocolInfo ""`,
 `PeerConnectionManager ""`, `PeerConnectionID -1`, `Direction Output`, `Status OK`.
 `RenderingControl` stores `Volume` (default 100) and `Mute` (default 0) and answers them back;
-nothing is mapped to the Cast receiver's volume in this issue (the volume decision is #7's;
-Kodi sends `SetVolume Master 100` once).
+`SetVolume`/`SetMute` call `notify_subscribers("RenderingControl")` when the stored value
+changes. Nothing is mapped to the Cast receiver's volume in this issue (the volume decision is
+#7's; Kodi sends `SetVolume Master 100` once).
 
 Notifications: `start()` runs one `diop-renderer` watch thread calling `poll()` every
 `RENDERER_POLL_INTERVAL`; `poll()` recomputes the derived state and, when it changed, calls
@@ -226,7 +232,9 @@ answer is never stale. `stop()` ends the thread.
   `_current_time` (`status["currentTime"]`, initial `0`), `_duration` (`status["media"]["duration"]`
   when present, kept once known, initial `None`). `status()` (`:66`) returns `{"state", "file",
   "current_time", "duration"}` — the control server's `/status` gains the two keys and stays a
-  valid answer. `SessionManager.status()`'s no-cast answer gains the same two keys:
+  valid answer. No `path` key is added: the renderer identifies its own cast by comparing
+  `status()["file"]` with `library.display_name(path)` (same-basename files collide), and
+  `SessionManager.status()`'s no-cast answer gains the same two keys:
   `{"state": const.STATE_IDLE, "file": None, "current_time": 0, "duration": None}`.
   The existing exact-dict `status()`/`manager.status()` assertions in `tests/test_session.py` are
   updated along with the new cases.
@@ -267,7 +275,8 @@ answer is never stale. `stop()` ends the thread.
   and the renderer before the control server, in that order. With the setting off nothing changes.
 - diop does not configure Kodi's UPnP settings: the user enables them (README). The three key
   names are already recorded in the repo docs and are readable; Manual Verification step 1 only
-  confirms they are enabled on the box.
+  confirms they are enabled on the box. The bridge ships no startup warning when they are off: the
+  existing `diop: UPnP renderer bridge on, …` info line and the README are the channel.
 
 ## Implementation Steps
 
@@ -388,8 +397,9 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   error code and description; the GENA property set escapes values and names the properties;
   `SUBSCRIBE` header parsing (`CALLBACK`, `NT`, `SID`, `TIMEOUT` with and without `Second-`).
 - `tests/test_ssdp.py` — `alive_messages` produces one message per NT with the right `NT`/`USN`
-  and `LOCATION`; `byebye_messages` omits `LOCATION`; `search_replies` answers each matching `ST`
-  and `ssdp:all` (six replies) and nothing for an unrelated `ST`; the responder's request handling
+  and `LOCATION`; `byebye_messages` omits `LOCATION`; `search_replies` answers a matching `ST`
+  with that `ST` and its matching `USN` and `ssdp:all` with six replies, one per NT bearing that
+  NT as `ST` and its own `USN`, and nothing for an unrelated `ST`; the responder's request handling
   answers one M-SEARCH datagram with a unicast reply (drive the handler function directly, not the
   socket, so it runs anywhere).
 - `tests/test_renderer.py` — `MediaRenderer` against a fake manager (recording
@@ -397,7 +407,8 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   `SetAVTransportURI` resolves the path from the DIDL `<item id>` base64 and from a percent-encoded
   URI basename, resets `TransportStatus` to `OK` after a failed `Play`, and faults `716` for a name
   outside the library, an `escape://` URI and a directory; `Play` faults `717` for a speed other
-  than 1, `701` without a URI, `701` for a refused file (a fake `classify` returning `REFUSE`,
+  than 1, `701` without a URI, `701` for a refused file (a temp library file with an unsupported
+  extension such as `film.avi`, which `format.classify` refuses on the extension before probing,
   with `notify` called with the plan's `reason`), resumes instead of re-casting when paused, and
   otherwise calls `cast(path, title, 0.0, duration, prepared=…, stub=False)` with the
   classification's values; `Pause`/`Stop`/`Seek` turn a manager reply of
@@ -462,8 +473,4 @@ controller and the physical receiver:
 
 ## Open Questions
 
-- Should the service ship a startup warning (a `kodi.notify`) when `services.upnp`,
-  `services.upnpserver` or `services.upnpcontroller` are off while `upnp_bridge` is on? No
-  precedent decides it: the add-on's only user-facing configuration check is at the point of use
-  (`default.py:72-73`), `service.py` notifies nothing today, and the README already tells the user
-  to enable the three settings.
+- None.
