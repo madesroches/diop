@@ -153,18 +153,23 @@ class _CastAttempt:
   Always set `attempt.result` and `attempt.done` under the lock.
 - **Completion (failure)** — when `session.start()` raises, take `_lock`: record `{"ok": False,
   "error": str(error)}`, set `attempt.result` and `attempt.done` so a coalesced duplicate gets the
-  failure reply, and clear `_active` only if it is still `attempt`. Log `error` `diop: cast of
-  <name> failed: <error>`.
+  failure reply, and clear `_active` only if it is still `attempt`. When the raised error is the
+  abort (the session already logged `diop: cast aborted: <error>` at `info`, and every start
+  failure goes through `_handle_start_failure`) log `info` `diop: cast of <name> aborted: <error>`,
+  since a superseded cast is now routine; otherwise log `error` `diop: cast of <name> failed:
+  <error>`.
 - `status()`, `kodi_event()` and `stop()` read `_active.session`; `stop()` sets `_active = None`
   and stops the session once, as before.
 
 ## Implementation Steps
 
 1. `plugin.video.diop/resources/lib/const.py`: add `.mkv` to `MIME_TYPES`, simplify
-   `LIBRARY_EXTENSIONS`, set `CAST_REQUEST_TIMEOUT = 75.0`; rewrite the two comments that still
-   mention the remux — `:32` ("/cast blocks while the file is remuxed and the LOAD is
-   acknowledged") and `:57` ("Every extension the add-on lists and classifies: what it can cast
-   as-is, plus .mkv (remuxed)").
+   `LIBRARY_EXTENSIONS`, set `CAST_REQUEST_TIMEOUT = 75.0`; rewrite the three comments that still
+   mention the remux or predate `.mkv` — `:32` ("/cast blocks while the file is remuxed and the
+   LOAD is acknowledged"), `:42` ("Extensions the Default Media Receiver documents, plus .mov (an
+   MP4-family guess)" → the receiver-documented types plus `.mov` and `.mkv`, both measured to play
+   though undocumented), and `:57` ("Every extension the add-on lists and classifies: what it can
+   cast as-is, plus .mkv (remuxed)").
 2. `plugin.video.diop/resources/lib/format.py`: rewrite `Plan`/`Prepared`, `classify` and
    `prepare`; delete the remux path and its unused imports/constants; rewrite the module docstring
    (`:1`, "remux an MKV to MP4 with ffmpeg") and `FormatError`'s docstring (`:67`, "cannot be
