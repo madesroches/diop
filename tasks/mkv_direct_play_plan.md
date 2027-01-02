@@ -206,6 +206,12 @@ class _CastAttempt:
   codec refusals and the stub duration; without probing MKV would lose both. Reusing the
   receiver-reported duration or caching probe results is left for later.
 - **No cache and no streamed remux** (measurements in `docs/cast-notes.md`).
+- **A `cast-current` flip while Kodi plays diop's own stub** is not special-cased: the stub URL
+  (`http://127.0.0.1:…`) is a different identity from the active cast, so the superseding rule
+  stops the live cast and the new cast then fails `library.resolve_path` on the `://` path — the
+  same outcome as before this plan. Coalescing the stub URL or notifying "already casting" adds
+  design surface this plan does not carry, and coalescing alone would also make `_cast_current`
+  stop the stub player, which ends the cast.
 
 ## Decisions
 
@@ -217,6 +223,9 @@ class _CastAttempt:
   audio stream (DTS/TrueHD only); subtitle codecs are not refused.
 - Preparation feedback uses `DialogProgressBG`; duplicate casts of the same file coalesce (no
   stub URL on the duplicate), another file supersedes the active cast immediately.
+- AFK: DTS stays refused — plain DTS decoding from a direct Matroska cast is unverified, so `SUPPORTED_AUDIO` keeps DTS out and a DTS-only MKV keeps the "audio codec DTS" refusal, with no change to the plan's codec sets.
+- AFK: The late-seek stall in `Green Room` (5640 s and 5696 s of 5701 s) gets no cue-index investigation, seek workaround or per-file special case; the file's DTS audio keeps it refused unless it also carries a supported audio track.
+- AFK: Both `cast-current` fixes are declined — a second flip while Kodi plays diop's own stub keeps today's outcome (the superseding rule stops the live cast, then the stub URL fails `library.resolve_path`), because both add design surface outside issue #32 and coalescing the stub URL would also require `_cast_current` to skip `stop_player`.
 
 ## Documentation
 
@@ -282,19 +291,3 @@ On the Windows Kodi box with the real Streamer:
    <name> coalesced`, no `loading -> stopping`; click another item while it prepares: the second
    starts immediately and the first logs an abort at its next abort check (once its `ffprobe`
    returns, if it was still inside it). Not automated: Kodi invocations and real receiver timing.
-
-## Open Questions
-
-- Does the Streamer decode plain DTS audio from a direct Matroska cast? Cast status only proved
-  playback of the video pipeline for the DTS fixtures (`PLAYING`, `currentTime` advancing,
-  `FINISHED`); the 3 DTS-only MKVs in the library stay refused until this is verified.
-- Late seeks in the one tested DTS file (`Green Room`, 5640 s and 5696 s of 5701 s) stalled at
-  `PLAYING` with a frozen `currentTime`; whether its cue index is atypical is not yet known.
-- What should a `cast-current` (`default.py:_cast_current`) flip do when Kodi is already playing
-  diop's own silent stub? After a successful `mode=cast-current` Kodi's active player is the stub,
-  so `playing_target()` returns the stub URL (`http://127.0.0.1:<port>/<token>`) and a drifting
-  `start_time`; under the superseding rule the second flip stops the live cast and then fails
-  `library.resolve_path` on the `://` path. Whether to apply the proposed fix — recognise the
-  active cast's stub URL as the same cast and coalesce, or notify "already casting" instead of
-  calling `/cast` — is a choice for the user, since both add design surface the plan does not
-  contain.
