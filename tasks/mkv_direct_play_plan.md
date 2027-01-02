@@ -75,9 +75,11 @@ active cast immediately.
     `Prepared = namedtuple("Prepared", "path content_type duration")`.
 - Remove `REMUX`, `remux_command`, `remux`, `_stop_process`, `_remove_tree`, `KILL_TIMEOUT`,
   `MP4_COPY_VIDEO`, `MP4_COPY_AUDIO`, `SUPPORTED_SUBTITLES` and the imports only they used
-  (`shutil`, `subprocess`, `tempfile`, `time`). `prepare(path, ffmpeg=const.DEFAULT_FFMPEG,
-  log=None, probe=None)` classifies and returns `Prepared(path, content_type, duration)` or raises
-  `FormatError(reason)`; `ffmpeg` only locates `ffprobe` (`ffprobe_executable`, unchanged).
+  (`shutil`, `tempfile`, `time`); `import subprocess` stays, it is the probe's only subprocess
+  dependency (`subprocess.run` default, `CREATE_NO_WINDOW`, `TimeoutExpired`).
+  `prepare(path, ffmpeg=const.DEFAULT_FFMPEG, log=None, probe=None)` classifies and returns
+  `Prepared(path, content_type, duration)` or raises `FormatError(reason)`; `ffmpeg` only locates
+  `ffprobe` (`ffprobe_executable`, unchanged).
 - `session.py`: `_run_start` calls `self._prepare(path, ffmpeg=self._ffmpeg, log=self._log_fn)`;
   drop `self._temp_dir`, the `shutil` import and the `shutil.rmtree` in `_close_resources`;
   everything else (media server, LOAD, stub duration) is unchanged — the media server now serves
@@ -139,8 +141,9 @@ class _CastAttempt:
   which the bridge mirrors as "stop the cast"). Logs `info` `diop: duplicate cast of <name>
   coalesced`.
 - **Superseding** — a request with a different identity installs its own attempt under `_lock`,
-  then outside the lock stops the previous session (which aborts an in-flight prepare/launch
-  immediately; the old caller gets the usual `cast aborted` failure) and starts its own. Logs
+  then outside the lock stops the previous session (the old cast reports `cast aborted` at its
+  next abort check — immediately once past the probe, otherwise when `ffprobe` returns, at most
+  `FFPROBE_TIMEOUT`) and starts its own. Logs
   `info` `diop: replacing the active cast with <name>`. A finished (`idle`) active attempt is
   replaced the same way so re-casting a finished film starts fresh.
 - **Completion (success)** — after `session.start()` returns, take `_lock`: if `self._active is not
@@ -194,18 +197,9 @@ class _CastAttempt:
   whose default audio is DTS but has an AC-3 track is cast as-is rather than remuxed to the AC-3
   track (no such file in the current library sample). VP8/Vorbis/VP9/AV1 MKVs and 8-bit/4K
   variants were not direct-play tested but are cast as-is under the supported-codec sets.
-- **DTS-only audio stays refused**: the Streamer does not decode DTS-HD/TrueHD and plain DTS
-  (the 3 DTS MKVs in the library) was not confirmed audible; a refused cast is clearer than a
-  silent one. Subtitles are no longer refused because PGS/VobSub MKVs played to `FINISHED`.
 - **Keep `ffprobe` classification** despite the 5.6 s cold probe on the USB drive: it gives the
   codec refusals and the stub duration; without probing MKV would lose both. Reusing the
   receiver-reported duration or caching probe results is left for later.
-- **Keep the `ffmpeg_path` setting name** (it locates `ffprobe` beside it) rather than migrating
-  settings.
-- **Progress dialog rather than a toast**: toasts queue; `DialogProgressBG` persists for exactly
-  the request and is closed before the notification.
-- **Coalesced duplicate returns `{"ok": True}` with no `stub_url`** so the second plugin
-  invocation does not replay Kodi's stub player.
 - **No cache and no streamed remux** (measurements in `docs/cast-notes.md`).
 
 ## Decisions
@@ -280,9 +274,9 @@ On the Windows Kodi box with the real Streamer:
    pointing at the `G:` file, then `loading -> buffering -> playing`; the TV plays. Not automated:
    needs Kodi's GUI, the Streamer and the USB file.
 2. Click the same listing item twice quickly while it prepares: one cast, `diop: duplicate cast of
-   <name> coalesced`, no `loading -> stopping`; click another item while it prepares: the first
-   logs an abort and the second starts immediately. Not automated: Kodi invocations and real
-   receiver timing.
+   <name> coalesced`, no `loading -> stopping`; click another item while it prepares: the second
+   starts immediately and the first logs an abort at its next abort check (once its `ffprobe`
+   returns, if it was still inside it). Not automated: Kodi invocations and real receiver timing.
 
 ## Open Questions
 
@@ -291,3 +285,11 @@ On the Windows Kodi box with the real Streamer:
   `FINISHED`); the 3 DTS-only MKVs in the library stay refused until this is verified.
 - Late seeks in the one tested DTS file (`Green Room`, 5640 s and 5696 s of 5701 s) stalled at
   `PLAYING` with a frozen `currentTime`; whether its cue index is atypical is not yet known.
+- What should a `cast-current` (`default.py:_cast_current`) flip do when Kodi is already playing
+  diop's own silent stub? After a successful `mode=cast-current` Kodi's active player is the stub,
+  so `playing_target()` returns the stub URL (`http://127.0.0.1:<port>/<token>`) and a drifting
+  `start_time`; under the superseding rule the second flip stops the live cast and then fails
+  `library.resolve_path` on the `://` path. Whether to apply the proposed fix — recognise the
+  active cast's stub URL as the same cast and coalesce, or notify "already casting" instead of
+  calling `/cast` — is a choice for the user, since both add design surface the plan does not
+  contain.
