@@ -485,4 +485,22 @@ controller and the physical receiver:
 
 ## Open Questions
 
-- None.
+- **`GetPositionInfo.RelTime` never advances** (`MediaRenderer` → `GetPositionInfo`, and
+  `CastSession._current_time`): the receiver pushes no further `MEDIA_STATUS` during a cast, so the
+  last reported `currentTime` stays frozen and Kodi's `time`/`percentage` never move. Decide the
+  position source: interpolate from a play-start monotonic stamp plus `currentTime` anchors (reset
+  on pause/seek), inside `MediaRenderer` or `CastSession`, or have the watch thread poll media
+  `GET_STATUS` (a new `EXPECTED_REPLIES` entry and a ~0.5 s request to the receiver).
+- **The derived-state table answers `STOPPED` in the window right after `Play`**: its `idle` row
+  contradicts the plan's own claim that `GetTransportInfo` reports `TRANSITIONING` until the cast
+  reaches `playing`. Decide whether to apply the fix: add a cast-requested/pending flag set by
+  `Play` (cleared when the session reports a state or the cast fails or ends) and an explicit
+  table row — `started` with a pending cast and session `idle` → `TRANSITIONING` — so the window
+  never reports `STOPPED`.
+- **`Play` identifies the running cast by base name** (`Play(Speed)` resume condition, and
+  `SessionManager.status()`): a paused cast of a same-named file in another folder or source is
+  resumed instead of casting the selected file, and `## Decisions` does not record the collision.
+  Decide whether to apply the fix: either carry the resolved real path in `status()` (a key the
+  plan currently declines to add) and compare that in the renderer, or record the collision and
+  its consequence (a `Play` on a colliding file resumes the other file's cast) as an explicit
+  accepted risk in `## Decisions`.
