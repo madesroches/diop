@@ -525,24 +525,9 @@ differently from the scratch script, and what is still to be measured with it:
   with every evented variable of that service — including `SinkProtocolInfo`, which is the only way
   Omega learns the sink list. Later property changes go out on `poll()` with incrementing `SEQ`.
 
-First live run with the add-on's own renderer (Kodi 21.3 Omega, TV `192.168.2.157`) — fill in:
-
-- `kodi.log` lines `diop: UPnP renderer bridge on, "Diop (living-room TV)" at http://…/dd.xml`
-  and `created player Diop (living-room TV)`:
-- The `SetAVTransportURI` payload Kodi sent (`CurrentURI`, the DIDL `<item id>`, `<dc:title>`), the
-  path the renderer resolved and the `diop: serving … at http://…` line:
-- The `Play` → `GetTransportInfo`/`GetPositionInfo` exchange while the cast starts (`TRANSITIONING`
-  → `PLAYING`) and the `diop: timing load->playing=… currentTime>0=…` line:
-- `Player.GetProperties` (`time`, `totaltime`, `percentage`, `speed`) at two points during
-  playback against the renderer's `RelTime`:
-- A `Player.Seek` (`Seek Unit=REL_TIME Target=…`) → media `SEEK` → the answering `MEDIA_STATUS`
-  `currentTime` and the reported `time` afterwards:
-- A refused (DTS-only) file: SOAP fault 701 `Transition not available`, the Kodi "Playback failed"
-  toast, diop's notification naming the codec, and the next play working (the `TransportStatus`
-  reset in `SetAVTransportURI`):
-- A cast-side pause and a cast-side stop (`PAUSED_PLAYBACK`/`STOPPED` through the `poll()` notify)
-  and what `CUPnPPlayer` did with each within ~1 s:
-- Anything the Streamer or Kodi did that is new since the spike:
+The live run of the add-on's own renderer (Kodi 21.3 Omega, TV `192.168.2.157`) is still to be
+recorded: its measurements come from the plan's Manual Verification steps
+(`tasks/upnp_renderer_bridge_plan.md`), and nothing is filled in from memory.
 
 ### Kodi 22 nightly: how to run it without touching the 21.3 profile
 

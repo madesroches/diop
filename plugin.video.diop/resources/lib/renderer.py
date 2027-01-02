@@ -87,6 +87,14 @@ def _parse_bool(value):
     return None
 
 
+def _reported_time(status):
+    """Return the session's reported current_time in seconds, 0.0 when it reported none."""
+    reported = status.get("current_time")
+    if isinstance(reported, bool) or not isinstance(reported, (int, float)):
+        return 0.0
+    return float(reported)
+
+
 def _decode_item_id(item_id):
     """Return the local path a DIDL <item id> encodes (base64), or None."""
     if not isinstance(item_id, str) or not item_id:
@@ -331,10 +339,7 @@ class MediaRenderer:
                 and math.isfinite(duration) and duration > 0
                 and (reported_path is None or reported_path == self._path)):
             self._session_duration = float(duration)
-        reported = status.get("current_time")
-        if isinstance(reported, bool) or not isinstance(reported, (int, float)):
-            reported = 0.0
-        reported = float(reported)
+        reported = _reported_time(status)
         if reported != self._session_time:
             self._session_time = reported
             self._position_value = reported
@@ -499,19 +504,44 @@ class MediaRenderer:
         if plan.action == format.REFUSE:
             self._fail(plan.reason)
             raise upnp.UpnpError("Transition not available", 701)
+        now = self._monotonic()
+        anchor = self._coalesced_anchor(status, path)
         with self._lock:
             self._started = True
             self._pending_counter += 1
             token = self._pending_counter
             self._pending = token
-            self._position_value = 0.0
-            self._position_stamp = None
-            self._last_rel_time = 0.0
+            if anchor is not None:
+                # The manager coalesces this Play into the cast that is still running, so the
+                # receiver plays on at its own position: anchor there, not at zero.
+                self._position_value = anchor
+                self._session_time = anchor
+                self._position_stamp = now if status.get("state") == const.STATE_PLAYING else None
+                self._last_rel_time = float(int(anchor))
+            else:
+                self._position_value = 0.0
+                self._position_stamp = None
+                self._last_rel_time = 0.0
             self._duration = plan.duration
             self._session_duration = None
         threading.Thread(target=self._cast_thread, args=(path, title, plan, token),
                          name="diop-renderer-cast", daemon=True).start()
         return {}
+
+    def _coalesced_anchor(self, status, path):
+        """Return the position a Play of path coalesces into, or None when it starts afresh.
+
+        SessionManager coalesces a cast whose identity matches the cast still running, so a
+        Play of the file that is already casting leaves the receiver playing where it is and
+        pushes no further MEDIA_STATUS: the anchor has to be the reported position, since the
+        next report is never coming.
+        """
+        if not isinstance(status, dict) or status.get("path") != path:
+            return None
+        if status.get("state") in (None, const.STATE_IDLE, const.STATE_FAILED,
+                                   const.STATE_STOPPING):
+            return None
+        return _reported_time(status)
 
     def _cast_thread(self, path, title, plan, token):
         """Start the cast for a Play and clear the pending token when the call returns."""

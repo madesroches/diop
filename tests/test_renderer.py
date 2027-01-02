@@ -834,6 +834,24 @@ class PositionTest(RendererCase):
         self.clock.advance(2)
         self.assertEqual(self.rel_time(renderer), "0:00:02")
 
+    def test_a_play_that_coalesces_into_the_running_cast_keeps_the_reported_position(self):
+        renderer = self.make_renderer()
+        self.play_and_settle(renderer, state=const.STATE_PLAYING, current_time=120, duration=600.0)
+        self.assertEqual(self.rel_time(renderer), "0:02:00")
+        self.clock.advance(5)
+        self.assertEqual(self.rel_time(renderer), "0:02:05")
+        self.manager.calls.clear()
+        # Kodi loads and plays the file that is already casting: the manager coalesces that
+        # Play into the running cast, which leaves the receiver playing where it is and pushes
+        # no further MEDIA_STATUS, so the anchor has to be the reported time, not zero.
+        self.load_file(renderer, "film.mp4")
+        self.play(renderer)
+        self.assertTrue(wait_for(lambda: renderer._pending is None))
+        self.assertEqual(self.manager.kinds(), ["cast"])
+        self.assertEqual(self.rel_time(renderer), "0:02:00")
+        self.clock.advance(3)
+        self.assertEqual(self.rel_time(renderer), "0:02:03")
+
     def test_a_resume_anchors_the_position_at_the_answered_rel_time(self):
         renderer = self.make_renderer()
         self.play_and_settle(renderer, state=const.STATE_PLAYING, current_time=12, duration=60.0)
