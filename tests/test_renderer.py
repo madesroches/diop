@@ -2,6 +2,7 @@ import base64
 import http.client
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -1157,6 +1158,21 @@ class RendererServerTest(RendererCase):
                 self.assertEqual(response.status, 405)
                 if allow is not None:
                     self.assertEqual(response.getheader("Allow"), allow)
+
+    def test_a_rejected_method_with_a_body_closes_the_connection_instead_of_desyncing(self):
+        sock = socket.create_connection(("127.0.0.1", self.server.port), timeout=5)
+        self.addCleanup(sock.close)
+        sock.sendall(b"PUT /ctrl/AVTransport HTTP/1.1\r\nHost: diop\r\n"
+                     b"Content-Length: 5\r\n\r\nhello")
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = sock.recv(4096)
+            self.assertTrue(chunk, "the server closed before answering the PUT")
+            data += chunk
+        self.assertIn(" 405 ", data.split(b"\r\n")[0].decode("latin-1"))
+        self.assertIn(b"Connection: close", data)
+        # The unread body must not be read back as the next request line.
+        self.assertEqual(sock.recv(4096), b"")
 
     def test_an_unknown_action_or_a_mismatched_service_answers_a_fault(self):
         response, body = self.soap("AVTransport", "Bogus")

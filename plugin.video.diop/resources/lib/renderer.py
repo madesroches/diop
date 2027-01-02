@@ -964,10 +964,17 @@ class RendererHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def _empty(self, code, extra_headers=None):
+        # Only do_POST reads a request body, so an error answered here (a rejected method
+        # in particular) leaves the body in the socket; without closing, the keep-alive
+        # loop would parse those leftover bytes as the next request line.
+        if code >= 400:
+            self.close_connection = True
         self.send_response(code)
         for key, value in (extra_headers or {}).items():
             self.send_header(key, value)
         self.send_header("Content-Length", "0")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
 
 
