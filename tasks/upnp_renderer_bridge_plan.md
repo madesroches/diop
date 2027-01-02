@@ -93,8 +93,10 @@ service types, `RENDERER_SUBSCRIPTION_TIMEOUT = 1800`, `RENDERER_ALIVE_INTERVAL 
 - `alive_messages(uuid, location, max_age)` → one `NOTIFY * HTTP/1.1` per NT (`upnp:rootdevice`,
   `uuid:<uuid>`, the device type, each of the three service types) with `HOST
   239.255.255.250:1900`, `CACHE-CONTROL: max-age=1800`, `LOCATION`, `NT`, `NTS: ssdp:alive`,
-  `SERVER: <os>/<ver> UPnP/1.0 diop/<version>`, `USN`. `byebye_messages(uuid)` is the same with
-  `NTS: ssdp:byebye` and no `LOCATION`/`CACHE-CONTROL`.
+  `SERVER: <os>/<ver> UPnP/1.0 diop/<version>`, `USN`. `<os>/<ver>` is `platform.system()`/
+  `platform.release()` and `diop/<version>` is `const.USER_AGENT` (stdlib `platform`, imported by
+  `ssdp.py`; no new const is needed). `byebye_messages(uuid)` is the same with `NTS: ssdp:byebye`
+  and no `LOCATION`/`CACHE-CONTROL`.
 - `search_replies(uuid, location, st, max_age)` → the unicast `HTTP/1.1 200 OK` replies for one
   `M-SEARCH`: an empty list when `st` is not one of the device's NTs and not `ssdp:all`, one reply
   otherwise (six for `ssdp:all`), each echoing the requested `ST` and the matching `USN`.
@@ -114,6 +116,10 @@ service types, `RENDERER_SUBSCRIPTION_TIMEOUT = 1800`, `RENDERER_ALIVE_INTERVAL 
 | `SUBSCRIBE /evt/<service>` | `200` with `SID: uuid:<random>`, `TIMEOUT: Second-1800`; with `CALLBACK: <url>` and `NT: upnp:event` it registers a subscriber and posts the initial `NOTIFY` (`SEQ: 0`) with every evented property of the service; with only a `SID` it renews that subscription and answers the same `SID`. |
 | `UNSUBSCRIBE /evt/<service>` | `200` for a known `SID`, `412` otherwise; drops the subscriber. |
 | anything else | `404`. |
+
+`RendererServer` follows the `MediaServer`/`ControlServer` pattern — `ThreadingHTTPServer` bound to
+`(lan_ip, 0)` with `daemon_threads`, a `Bound...Handler` subclass, idempotent `start()`, `stop()`
+joining its thread — and its thread is named `diop-renderer-http`.
 
 SOAP parsing: `SOAPACTION` unquoted, the part after `#` is the action name; the body is parsed
 with `xml.etree.ElementTree`, the first child of `Body` is the action element and its child
@@ -163,11 +169,15 @@ stub=False)` — and answers `{}` at once; `GetTransportInfo` reports `TRANSITIO
 session reaches `playing`. A cast that fails later logs the error, calls `notify(message)` and
 sets `transport = STOPPED` + `error = ERROR_OCCURED` so Kodi's wait ends.
 
-`Pause` → `manager.pause()`, `PAUSED_PLAYBACK`. `Stop` → `manager.stop()`, `STOPPED` (Kodi sends
-`Stop` up to three times; `manager.stop()` is idempotent). `Seek(Unit, Target)`: `REL_TIME` and
-`ABS_TIME` (both absolute positions in the track), `Target` parsed as `H:MM:SS(.fff)` or plain
-seconds; other units → fault `710`, unparsable target → fault `711`, a cast with no media session
-yet → fault `701`; then `manager.seek(seconds)`. `GetCurrentTransportActions` answers
+`Pause` answers `{}` after `manager.pause()`, and `PAUSED_PLAYBACK` comes from the derived table
+once the session state reaches `paused`. `Stop` answers `{}` after `manager.stop()` (Kodi sends
+`Stop` up to three times; `manager.stop()` is idempotent), and `STOPPED` likewise comes from the
+derived table. Action handlers never write `transport` directly — it is the last value the derived
+table reported. `Seek(Unit, Target)`: `REL_TIME` and `ABS_TIME` (both absolute positions in the
+track), `Target` parsed as `H:MM:SS(.fff)` or plain seconds; other units → fault `710`, unparsable
+target → fault `711`, a cast with no media session yet → fault `701`; then `manager.seek(seconds)`.
+`Pause`/`Stop`/`Seek` turn a manager reply carrying `ok: False` into a SOAP fault `701` (log the
+error, call `notify`) instead of answering `{}`. `GetCurrentTransportActions` answers
 `Play,Pause,Stop,Seek`. `Next`/`Previous`/`SetNextAVTransportURI` → fault `701` (no queue), and
 `SetPlayMode` is fault `712` unless `NORMAL`.
 
@@ -229,11 +239,18 @@ answer is never stale. `stop()` ends the thread.
 - `CastSession.start(..., prepared=None, stub=True)`: `prepared` skips `self._prepare` in
   `_run_start` (the renderer already classified the file, and the two verdicts should not be able
   to disagree); `stub=False` skips the `127.0.0.1` stub server and leaves `_stub_url` None — the
-  bridge gives Kodi a real player, so there is nothing for the stub to be fetched by.
+  bridge gives Kodi a real player, so there is nothing for the stub to be fetched by. `_run_start`
+  keeps two independent conditions: the stub server starts only when `stub` is true *and* the
+  reported duration is known; the `diop: no stub player for %s: its duration is unknown` line is
+  logged only when `stub` is true and the duration is unknown; and the returned `"duration"` is the
+  known duration whatever `stub` is.
 - `SessionManager.cast(path, title=None, start_time=0.0, duration=None, prepared=None, stub=True)`
   forwards both, and `SessionManager.pause()`, `resume()`, `seek(seconds)` forward to the active
   session's method, answering `{"ok": False, "error": ...}` when there is no loaded cast and
-  `{"ok": True}` otherwise — the same result shape as `stop()` (`:637`).
+  `{"ok": True}` otherwise — the same result shape as `stop()` (`:637`). Like `stop()`, each wraps
+  the forwarded call in `try/except Exception` and returns `{"ok": False, "error": str(error)}`, so
+  a `CastError` from `_transport_request` (no `mediaSessionId` yet, an `EXPECTED_REPLIES` mismatch,
+  a closed connection) never escapes into the SOAP handler.
 
 ### Service wiring (`service.py`)
 
@@ -248,14 +265,9 @@ answer is never stale. `stop()` ends the thread.
   UDP 1900 socket) logs at `error`, calls `kodi.notify` and leaves the bridge off with the
   control server still running. The `finally` stops only what started: SSDP, the renderer server
   and the renderer before the control server, in that order. With the setting off nothing changes.
-- Whether `services.upnp`, `services.upnpserver` and `services.upnpcontroller` are on while the
-  setting is on is readable through `kodi._jsonrpc("Settings.GetSettingValue", {"setting": …})`;
-  whether the service ships a startup warning for them stays a scope choice, and the three key
-  names are confirmed in Manual Verification step 1. diop does not configure Kodi's UPnP settings:
-  the user enables them (README).
-- The renderer's HTTP server is LAN-bound and unauthenticated, like the Cast receiver: the LAN is
-  the trust boundary, and every path it names goes through `library.resolve_path`/`resolve_file`,
-  so it can only cast allowlisted files to the configured `device_host`.
+- diop does not configure Kodi's UPnP settings: the user enables them (README). The three key
+  names are already recorded in the repo docs and are readable; Manual Verification step 1 only
+  confirms they are enabled on the box.
 
 ## Implementation Steps
 
@@ -270,9 +282,11 @@ answer is never stale. `stop()` ends the thread.
    pieces when it is on.
 7. Tests: `tests/test_upnp.py` (new), `tests/test_ssdp.py` (new), `tests/test_renderer.py` (new),
    `tests/test_session.py` (the new session/manager methods and the updated exact-dict
-   assertions), `tests/test_kodi.py` (`upnp_bridge` from the fake add-on), and a `getSettingBool`
-   on the shared fake `Addon` in `tests/fake_xbmc.py`.
-8. Version bump (`addon.xml` + `changelog.txt` top section, user-facing).
+   assertions), `tests/test_cast.py` (the `SEEK` entry in the `EXPECTED_REPLIES` pin),
+   `tests/test_kodi.py` (`upnp_bridge` from the fake add-on), and a `getSettingBool` on the shared
+   fake `Addon` in `tests/fake_xbmc.py`.
+8. Version bump (`addon.xml` + `changelog.txt` top section, user-facing), rewriting `addon.xml`'s
+   `<description>` so it no longer ends "Proof of concept: no discovery, no seek mirroring yet".
 9. Docs: `README.md`, `docs/design.md`, `docs/cast-notes.md`, `AGENTS.md`.
 10. `python3 -m unittest discover -s tests` and `python3 tools/build_repo.py --out dist`.
 
@@ -289,7 +303,7 @@ answer is never stale. `stop()` ends the thread.
 - `plugin.video.diop/resources/settings.xml`
 - `plugin.video.diop/addon.xml`, `plugin.video.diop/changelog.txt`
 - `tests/test_upnp.py`, `tests/test_ssdp.py`, `tests/test_renderer.py` (new),
-  `tests/test_session.py`, `tests/test_kodi.py`, `tests/fake_xbmc.py`
+  `tests/test_session.py`, `tests/test_cast.py`, `tests/test_kodi.py`, `tests/fake_xbmc.py`
 - `README.md`, `docs/design.md`, `docs/cast-notes.md`, `AGENTS.md`
 
 ## Trade-offs
@@ -326,6 +340,9 @@ answer is never stale. `stop()` ends the thread.
   Kodi 21.3 Omega, which never calls `ConnectionManager.GetProtocolInfo`.
 - The renderer's friendly name is the fixed constant `Diop (living-room TV)`, not a setting,
   because the user writes it into `playercorefactory.xml` by hand.
+- The on-screen OSD/scrubber gap is accepted; the stub-stream chain `#5 → #6 → #7 → #8 → #9`
+  stays the fallback if a real on-screen OSD/scrubber is ever required (recorded in
+  `docs/design.md`).
 
 ## Documentation
 
@@ -334,18 +351,30 @@ answer is never stale. `stop()` ends the thread.
   the fact that this turns on Kodi's DLNA library server on the LAN, the `playercorefactory.xml`
   rule matching `player="Diop (living-room TV)"` (user-created; diop ships none), "Play using…" as
   the per-item route, and the two known limits (no on-screen OSD/scrubber; Yatse/JSON-RPC
-  transport and times work). Also update the two lines the bridge makes stale: add `upnp_bridge`
-  to the configure steps' settings list, and replace the intro's "No discovery yet.".
+  transport and times work). Also update the lines the bridge makes stale: add `upnp_bridge` to
+  the configure steps' settings list; the service now also owns the LAN renderer server and the
+  SSDP responder (`:64`); the intro's "No discovery yet." and "seeking is not mirrored yet"
+  (`:18-19`); and "What it is" (`:149`) with its Follow-up lines (`:154-155`), now that seek is
+  mirrored and discovery exists.
 - `docs/design.md`: the bridge section stops being a candidate and becomes the implemented route;
-  record that GENA is part of it and that the DLNA server is accepted.
+  record that GENA is part of it and that the DLNA server is accepted. Correct the lines the
+  bridge falsifies: Topology (`:28-29`, the service now also runs the LAN renderer server and the
+  SSDP responder), Playback (`:76-77`, media `SEEK` is now sent and `PLAY`/`PAUSE` no longer come
+  only from the stub mirror), and the "What is mirrored today" / "**Deferred:** seek mirroring"
+  paragraph (`:128-138`).
 - `docs/cast-notes.md`: fill in the implementation's own measured run — the first real
   `SetAVTransportURI`/`Play`/`GetPositionInfo` exchange with the add-on's renderer, a seek, and a
   refused file's fault — and record anything new the Streamer or Kodi does (the spike section
   stays as the spike).
 - `AGENTS.md`: layout (the three modules and their dependencies: `ssdp.py`/`upnp.py` use `const`
   only, `renderer.py` uses `upnp`, `library`, `format`, `const`; `service.py` also starts the
-  renderer), the dependency lines, the `upnp_bridge` setting in the layout line for
-  `settings.xml`, and the renderer's tests in the test notes.
+  renderer, and its layout line (`:42-43`) is no longer just the media server and the Cast
+  session), the dependency lines, the `upnp_bridge` setting in the layout line for
+  `settings.xml`, the `/status` keys in the `control.py` line (`:62-63`), the `SEEK` entry in the
+  `EXPECTED_REPLIES` rule (`:114-116`), the mirror conventions moving behind `_transport_request`
+  (`:120-124`), the HTTP-servers rule gaining `RendererServer` and its `diop-renderer-http` thread
+  (`:129-132`), the new `info`-level lines in the visible-without-debug list (`:103-107`), the LAN
+  trust boundary's "when it ships" (`:165-166`), and the renderer's tests in the test notes.
 
 ## Testing Strategy
 
@@ -370,18 +399,19 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   outside the library, an `escape://` URI and a directory; `Play` faults `717` for a speed other
   than 1, `701` without a URI, `701` for a refused file (a fake `classify` returning `REFUSE`,
   with `notify` called with the plan's `reason`), resumes instead of re-casting when paused, and
-  otherwise calls `cast(path, title, 0.0, duration,
-  prepared=…, stub=False)` with the classification's values; every row of the derived-state table
-  by `subTest`, including `buffering` after `playing` vs after `loading` and a cast that ended
-  while a URI is loaded; `GetPositionInfo` formats `H:MM:SS` for `RelTime`/`TrackDuration`, echoes
-  `TrackURI`/`TrackMetaData`, and answers `NOT_IMPLEMENTED` for `AbsTime`; `Pause`/`Stop`/`Seek`
-  map onto the fake manager; `Seek` faults `710` for a bad unit, `711` for a bad target and `701`
-  when the manager reports no session; `GetProtocolInfo` contains the wildcard and the per-type
-  entries; `GetVolume`/`SetVolume`/`GetMute`/`SetMute` store and echo; `InstanceID` other than 0
-  faults `718` and an unknown action `401`; `subscribe` returns a `SID`, `poll()` after a state
-  change notifies each subscriber's callback with the AVTransport properties and does not notify
-  twice for the same state, while a failed callback drops the subscriber; `UNSUBSCRIBE` of an
-  unknown `SID` is `412`.
+  otherwise calls `cast(path, title, 0.0, duration, prepared=…, stub=False)` with the
+  classification's values; `Pause`/`Stop`/`Seek` turn a manager reply of
+  `{"ok": False, "error": "…"}` into a SOAP fault `701` instead of `{}`; every row of the
+  derived-state table by `subTest`, including `buffering` after `playing` vs after `loading` and a
+  cast that ended while a URI is loaded; `GetPositionInfo` formats `H:MM:SS` for
+  `RelTime`/`TrackDuration`, echoes `TrackURI`/`TrackMetaData`, and answers `NOT_IMPLEMENTED` for
+  `AbsTime`; `Pause`/`Stop`/`Seek` map onto the fake manager; `Seek` faults `710` for a bad unit,
+  `711` for a bad target and `701` when the manager reports no session; `GetProtocolInfo`
+  contains the wildcard and the per-type entries; `GetVolume`/`SetVolume`/`GetMute`/`SetMute`
+  store and echo; `InstanceID` other than 0 faults `718` and an unknown action `401`;
+  `subscribe` returns a `SID`, `poll()` after a state change notifies each subscriber's callback
+  with the AVTransport properties and does not notify twice for the same state, while a failed
+  callback drops the subscriber; `UNSUBSCRIBE` of an unknown `SID` is `412`.
 - `tests/test_renderer.py` (same file, over a real socket like `tests/test_range_server.py` does
   for `MediaServer`) — `RendererServer`: `GET /dd.xml` and each SCPD `200` `text/xml`,
   `POST /ctrl/AVTransport` with `SOAPACTION` `200` and the response envelope, a refused `Play`
@@ -392,9 +422,15 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   arrives (and the existing exact-dict `status()`/`manager.status()` assertions are updated with
   the new keys); `pause()`/`resume()`/`seek(seconds)` send media `PAUSE`/`PLAY`/`SEEK` with the
   current `mediaSessionId` and `SEEK`'s `currentTime`, raise `CastError` before the `LOAD` reply,
-  and `SessionManager`'s wrappers answer `{"ok": False, "error": …}` without a loaded cast;
-  `start(..., stub=False)` creates no stub server and answers `stub_url: None`; `start(...,
-  prepared=…)` does not call the `prepare` seam and serves the prepared content type/duration.
+  and `SessionManager`'s wrappers answer `{"ok": False, "error": …}` without a loaded cast and
+  `{"ok": False, "error": …}` when the forwarded call raises `CastError`;
+  `start(..., stub=False)` creates no stub server, answers `stub_url: None` together with the known
+  `duration`, and logs neither the stub line nor the "no stub player … its duration is unknown"
+  line; `start(..., prepared=…)` does not call the `prepare` seam and serves the prepared content
+  type/duration.
+- `tests/test_cast.py` — the `EXPECTED_REPLIES` pin gains a `SEEK` case beside `PLAY`/`PAUSE`
+  (`(const.NS_MEDIA, "SEEK")` → `("MEDIA_STATUS",)`), plus a wrong-reply-type case (a reply of
+  another type to `SEEK` raises `CastError`).
 - `tests/test_kodi.py` — `settings()` returns `upnp_bridge` from the fake add-on's
   `getSettingBool`.
 
@@ -426,5 +462,8 @@ controller and the physical receiver:
 
 ## Open Questions
 
-- None blocking. Recorded for later: whether the on-screen OSD gap ever needs the stub-stream
-  fallback (#7/#9).
+- Should the service ship a startup warning (a `kodi.notify`) when `services.upnp`,
+  `services.upnpserver` or `services.upnpcontroller` are off while `upnp_bridge` is on? No
+  precedent decides it: the add-on's only user-facing configuration check is at the point of use
+  (`default.py:72-73`), `service.py` notifies nothing today, and the README already tells the user
+  to enable the three settings.
