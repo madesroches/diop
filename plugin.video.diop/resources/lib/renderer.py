@@ -334,8 +334,9 @@ class MediaRenderer:
         if reported != self._session_time:
             self._session_time = reported
             self._position_value = reported
-            if state == PLAYING:
-                self._position_stamp = now
+            # A freshly reported position is already where the receiver is: never let the
+            # freeze branch below re-inflate it with elapsed time from a stale stamp.
+            self._position_stamp = now if state == PLAYING else None
         if state == PLAYING:
             if self._position_stamp is None:
                 self._position_stamp = now

@@ -770,6 +770,17 @@ class PositionTest(RendererCase):
         self.manager.set_status(current_time=20)
         self.assertEqual(self.rel_time(renderer), "0:00:22")
 
+    def test_a_pause_reporting_a_new_current_time_does_not_inflate_the_position(self):
+        renderer = self.make_renderer()
+        self.play_and_settle(renderer, state=const.STATE_PLAYING, current_time=10, duration=3600.0)
+        self.assertEqual(self.rel_time(renderer), "0:00:10")
+        self.clock.advance(600)
+        # The session leaves PLAYING in the same refresh that reports how far it got.
+        self.manager.set_status(state=const.STATE_PAUSED, current_time=610)
+        self.assertEqual(self.rel_time(renderer), "0:10:10")
+        self.clock.advance(30)
+        self.assertEqual(self.rel_time(renderer), "0:10:10")
+
     def test_rel_time_is_clamped_at_the_duration(self):
         renderer = self.make_renderer()
         self.play_and_settle(renderer, state=const.STATE_PLAYING, current_time=58, duration=60.0)
