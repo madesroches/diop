@@ -74,7 +74,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
     try:
-        tag = args.tag or release_tag(root)
+        tag = release_tag(root) if args.tag is None else args.tag
         version = check_release(root, tag)
     except ReleaseError as error:
         print("check_release: %s" % error, file=sys.stderr)

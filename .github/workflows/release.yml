@@ -20,6 +20,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -37,11 +39,14 @@ jobs:
       - if: github.ref == 'refs/heads/main'
         env:
           TAG: ${{ steps.version.outputs.tag }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          existing="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
+          existing="$(git ls-remote origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
           if [ -z "${existing}" ]; then
             git tag "${TAG}"
-            git push origin "refs/tags/${TAG}"
+            auth="$(printf 'x-access-token:%s' "${TOKEN}" | base64 -w0)"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+              push origin "refs/tags/${TAG}"
             echo "tagged ${TAG}"
           else
             # An annotated tag advertises the tag object plus its peeled commit
@@ -51,6 +56,11 @@ jobs:
               $2 == tag "^{}" {peeled = $1}
               $2 == tag {plain = $1}
               END {if (peeled != "") print peeled; else print plain}')"
+            if [ -z "${sha}" ]; then
+              echo "release: could not parse the remote sha for ${TAG} from:" \
+                   "${existing}" >&2
+              exit 1
+            fi
             if [ "${sha}" = "${GITHUB_SHA}" ]; then
               echo "${TAG} already points at ${GITHUB_SHA}; not retagging"
             else
