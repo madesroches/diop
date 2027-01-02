@@ -1,3 +1,5 @@
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
@@ -7,7 +9,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 from build_repo import read_addon
-from check_release import ReleaseError, check_release, parse_tag
+from check_release import ReleaseError, check_release, main, parse_tag, release_tag
 
 
 def write(path, text):
@@ -86,10 +88,37 @@ class CheckReleaseTest(unittest.TestCase):
                 check_release(Path(temp), "v0.1.0")
 
 
+class ReleaseTagTest(unittest.TestCase):
+    def test_release_tag_is_v_plus_the_addon_version(self):
+        with tempfile.TemporaryDirectory() as temp:
+            make_repo(Path(temp), version="0.2.1", changelog="v0.2.1\n- second\n")
+            self.assertEqual(release_tag(Path(temp)), "v0.2.1")
+
+    def test_missing_addon_xml_raises_release_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaises(ReleaseError):
+                release_tag(Path(temp))
+
+
 class RealRepoCheckReleaseTest(unittest.TestCase):
     def test_real_repo_tag_matches_addon_and_changelog(self):
         _, plugin_version = read_addon(REPO_ROOT / "plugin.video.diop")
         self.assertEqual(check_release(REPO_ROOT, "v" + plugin_version), plugin_version)
+
+    def test_no_tag_argument_checks_the_addon_version_and_prints_it(self):
+        _, plugin_version = read_addon(REPO_ROOT / "plugin.video.diop")
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = main([])
+        self.assertEqual(code, 0)
+        self.assertEqual(buffer.getvalue().strip(), plugin_version)
+
+    def test_stale_tag_argument_fails_the_check_with_a_message_on_stderr(self):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            code = main(["v0.0.0"])
+        self.assertEqual(code, 1)
+        self.assertTrue(errors.getvalue().startswith("check_release: "))
 
 
 if __name__ == "__main__":

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Check that a release tag matches the add-on version and its changelog.
 
-Run from the repo root as `python3 tools/check_release.py <tag>`.
+Run from the repo root as `python3 tools/check_release.py [<tag>]`: with a tag it checks that tag,
+without one it checks the tag implied by `plugin.video.diop/addon.xml`'s version.
 """
 
 import argparse
 import re
+import sys
 from pathlib import Path
 
 from build_repo import BuildError, read_addon
@@ -33,15 +35,25 @@ def _first_entry(changelog):
     return None
 
 
+def _addon_version(root):
+    try:
+        _, addon_version = read_addon(Path(root) / PLUGIN_ID)
+    except BuildError as error:
+        raise ReleaseError(str(error))
+    return addon_version
+
+
+def release_tag(root):
+    """Return the release tag for the version in plugin.video.diop/addon.xml."""
+    return "v" + _addon_version(root)
+
+
 def check_release(root, tag):
     """Validate the tag against plugin.video.diop and return the version string."""
     root = Path(root)
     version = parse_tag(tag)
     addon_dir = root / PLUGIN_ID
-    try:
-        _, addon_version = read_addon(addon_dir)
-    except BuildError as error:
-        raise ReleaseError(str(error))
+    addon_version = _addon_version(root)
     if addon_version != version:
         raise ReleaseError("%s: version %s does not match tag %s"
                            % (addon_dir / "addon.xml", addon_version, tag))
@@ -55,14 +67,17 @@ def check_release(root, tag):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Check a release tag against the add-on.")
-    parser.add_argument("tag", help="release tag, e.g. v0.1.0")
+    parser = argparse.ArgumentParser(
+        description="Check a release tag against the add-on, or the tag implied by addon.xml.")
+    parser.add_argument("tag", nargs="?",
+                        help="release tag, e.g. v0.1.0 (default: v + addon.xml version)")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
     try:
-        version = check_release(root, args.tag)
+        tag = args.tag or release_tag(root)
+        version = check_release(root, tag)
     except ReleaseError as error:
-        print("check_release: %s" % error)
+        print("check_release: %s" % error, file=sys.stderr)
         return 1
     print(version)
     return 0

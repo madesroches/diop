@@ -1,3 +1,7 @@
+v0.3.4
+- Merging a pull request to `main` now publishes the add-on: the Release workflow derives the
+  version from `addon.xml`, creates and pushes the `vX.Y.Z` tag and deploys GitHub Pages, so no
+  manual tag push is needed; a mismatched version or changelog entry fails the release.
 v0.3.3
 - Version bump only: no user-visible change.
 v0.3.2
