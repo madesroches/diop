@@ -226,11 +226,21 @@ class MediaRenderer:
         except Exception as error:
             self._log("diop: renderer notification failed: %s" % error, "warning")
 
-    def _fail(self, message):
-        """Log and show a failure and flag the transport status ERROR_OCCURED."""
-        self._log("diop: renderer failed: %s" % message, "error")
+    def _fail(self, message, token=None):
+        """Log and show a failure and flag the transport status ERROR_OCCURED.
+
+        With a token, a cast whose pending token a newer Play or a Stop superseded is only
+        logged: it must not flag the newer state as failed or notify the user.
+        """
         with self._lock:
-            self._error = "ERROR_OCCURED"
+            stale = token is not None and self._pending != token
+            if not stale:
+                self._error = "ERROR_OCCURED"
+        if stale:
+            self._log("diop: renderer ignoring a superseded cast failure: %s" % message,
+                      "debug")
+            return
+        self._log("diop: renderer failed: %s" % message, "error")
         self._notify_user(message)
 
     # Watch thread -------------------------------------------------------------
@@ -504,9 +514,9 @@ class MediaRenderer:
             result = self._manager.cast(path, title=title, start_time=0.0,
                                         duration=plan.duration, prepared=plan, stub=False)
             if not isinstance(result, dict) or not result.get("ok"):
-                self._fail(_error_text(result) or "cannot cast %s" % name)
+                self._fail(_error_text(result) or "cannot cast %s" % name, token)
         except Exception as error:
-            self._fail("cannot cast %s: %s" % (name, error))
+            self._fail("cannot cast %s: %s" % (name, error), token)
         finally:
             with self._lock:
                 if self._pending == token:
@@ -517,6 +527,10 @@ class MediaRenderer:
         return {}
 
     def _stop(self, arguments):
+        # Stop aborts a cast still in flight: drop its pending token so the cast thread
+        # reports the abort as superseded instead of flagging the transport error.
+        with self._lock:
+            self._pending = None
         self._manager_command("stop")
         return {}
 

@@ -96,6 +96,23 @@ class FakeManager:
         return dict(self.transport_result)
 
 
+class SupersededCastManager(FakeManager):
+    """The first cast blocks until released and answers aborted; any later one succeeds."""
+
+    def __init__(self):
+        super().__init__()
+        self.cast_entered = threading.Event()
+        self.cast_release = threading.Event()
+
+    def cast(self, path, title=None, start_time=0.0, duration=None, prepared=None, stub=True):
+        self.calls.append(("cast", path, title, start_time, duration, prepared, stub))
+        if len(self.calls) == 1:
+            self.cast_entered.set()
+            self.cast_release.wait(5.0)
+            return {"ok": False, "error": "cast aborted"}
+        return {"ok": True, "stub_url": None, "duration": None}
+
+
 class NotifyListener:
     """A local HTTP listener that records the GENA NOTIFY requests posted to it."""
 
@@ -420,6 +437,40 @@ class PlayTest(RendererCase):
         self.assertTrue(wait_for(lambda: bool(self.notifies)))
         self.assertEqual(self.notifies, ["cannot cast film.mp4: kaboom"])
         self.assertEqual(self.transport_info(renderer)["CurrentTransportStatus"], "ERROR_OCCURED")
+
+    def test_a_superseded_cast_that_is_aborted_leaves_the_newer_play_clean(self):
+        self.manager = SupersededCastManager()
+        renderer = self.make_renderer()
+        self.load_file(renderer, "film.mp4")
+        self.play(renderer)
+        self.assertTrue(self.manager.cast_entered.wait(3.0))
+        # A newer Play supersedes the cast still in flight and succeeds straight away.
+        self.play(renderer)
+        self.assertTrue(wait_for(lambda: renderer._pending is None))
+        self.assertEqual(self.manager.kinds(), ["cast", "cast"])
+        # The superseded cast now fails with the abort: it must neither flag the transport
+        # error nor notify the user while the newer Play runs.
+        self.manager.cast_release.set()
+        self.assertTrue(wait_for(
+            lambda: self.log_levels("superseded cast failure") == ["debug"]))
+        self.assertEqual(self.notifies, [])
+        self.assertEqual(self.transport_info(renderer)["CurrentTransportStatus"], "OK")
+
+    def test_a_cast_aborted_by_stop_leaves_the_transport_status_ok(self):
+        self.manager = SupersededCastManager()
+        renderer = self.make_renderer()
+        self.load_file(renderer, "film.mp4")
+        self.play(renderer)
+        self.assertTrue(self.manager.cast_entered.wait(3.0))
+        self.assertEqual(renderer.action("AVTransport", "Stop", {"InstanceID": "0"}), {})
+        self.assertIsNone(renderer._pending)
+        self.manager.cast_release.set()
+        self.assertTrue(wait_for(
+            lambda: self.log_levels("superseded cast failure") == ["debug"]))
+        self.assertEqual(self.notifies, [])
+        info = self.transport_info(renderer)
+        self.assertEqual(info["CurrentTransportState"], "STOPPED")
+        self.assertEqual(info["CurrentTransportStatus"], "OK")
 
     def test_play_resumes_a_paused_cast_of_the_same_file(self):
         renderer = self.make_renderer()

@@ -237,8 +237,8 @@ class SsdpResponder:
             if sock is None:
                 return
             remaining = next_alive - self._monotonic()
-            sock.settimeout(min(0.5, max(0.05, remaining)))
             try:
+                sock.settimeout(min(0.5, max(0.05, remaining)))
                 data, sender = sock.recvfrom(_RECV_SIZE)
             except socket.timeout:
                 data = None
