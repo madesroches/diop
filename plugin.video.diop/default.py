@@ -90,8 +90,9 @@ def _cast(handle, settings, path, title, start_time, duration=None):
     """Ask the service to cast path; notify the outcome and return the reply or None."""
     name = title or library.display_name(path)
     try:
-        reply = control.cast_path(kodi.control_json_path(), path, title=title,
-                                  start_time=start_time, duration=duration)
+        with kodi.progress("Preparing %s…" % name):
+            reply = control.cast_path(kodi.control_json_path(), path, title=title,
+                                      start_time=start_time, duration=duration)
     except control.ControlError as error:
         kodi.notify(str(error))
         _finish(handle)

@@ -464,5 +464,81 @@ class KodiPlayerBridgeTest(unittest.TestCase):
                                   if "handler failed" in message][0])
 
 
+class ProgressTest(unittest.TestCase):
+    def setUp(self):
+        self.xbmc = fake_xbmc.install()
+        self.xbmcgui = sys.modules["xbmcgui"]
+
+    def debug_messages(self):
+        return [message for message, level in self.xbmc.logs
+                if level == self.xbmc.LOGDEBUG and "background progress" in message]
+
+    def test_progress_creates_and_closes_the_background_dialog(self):
+        with kodi.progress("Preparing Film\u2026"):
+            self.assertEqual(self.xbmcgui.events,
+                             [("progress-create", "Diop", "Preparing Film\u2026")])
+            self.assertEqual(len(self.xbmcgui.progress_dialogs), 1)
+        self.assertEqual(self.xbmcgui.events,
+                         [("progress-create", "Diop", "Preparing Film\u2026"),
+                          ("progress-close",)])
+        self.assertEqual(self.xbmcgui.progress_dialogs[0].closes, 1)
+
+    def test_progress_uses_the_given_heading(self):
+        with kodi.progress("Preparing Film\u2026", heading="Others"):
+            pass
+        self.assertEqual(self.xbmcgui.events[0],
+                         ("progress-create", "Others", "Preparing Film\u2026"))
+
+    def test_progress_closes_the_dialog_when_the_block_raises(self):
+        with self.assertRaises(RuntimeError):
+            with kodi.progress("Preparing Film\u2026"):
+                raise RuntimeError("kaboom")
+        self.assertEqual(self.xbmcgui.events[-1], ("progress-close",))
+        self.assertEqual(self.xbmc.logs, [])
+
+    def test_progress_is_a_silent_no_op_without_dialog_progress_bg(self):
+        original = self.xbmcgui.DialogProgressBG
+        self.addCleanup(setattr, self.xbmcgui, "DialogProgressBG", original)
+        del self.xbmcgui.DialogProgressBG
+        ran = False
+        with kodi.progress("Preparing Film\u2026"):
+            ran = True
+        self.assertTrue(ran)
+        self.assertEqual(self.xbmcgui.events, [])
+        self.assertEqual(len(self.debug_messages()), 1)
+
+    def test_progress_is_a_silent_no_op_when_create_raises(self):
+        original = self.xbmcgui.DialogProgressBG
+        self.addCleanup(setattr, self.xbmcgui, "DialogProgressBG", original)
+
+        class Broken:
+            def create(self, heading, message):
+                raise RuntimeError("no GUI yet")
+
+            def close(self):
+                raise AssertionError("close must not be called after a failed create")
+
+        self.xbmcgui.DialogProgressBG = Broken
+        ran = False
+        with kodi.progress("Preparing Film\u2026"):
+            ran = True
+        self.assertTrue(ran)
+        self.assertEqual(self.xbmcgui.events, [])
+        self.assertIn("no GUI yet", self.debug_messages()[0])
+
+    def test_a_failing_close_is_logged_at_debug_and_never_raised(self):
+        original = self.xbmcgui.DialogProgressBG
+        self.addCleanup(setattr, self.xbmcgui, "DialogProgressBG", original)
+
+        class BrokenClose(self.xbmcgui.DialogProgressBG):
+            def close(self):
+                raise RuntimeError("window is gone")
+
+        self.xbmcgui.DialogProgressBG = BrokenClose
+        with kodi.progress("Preparing Film\u2026"):
+            pass
+        self.assertIn("window is gone", self.debug_messages()[0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -80,41 +80,38 @@ model; the add-on works around them rather than solving them (see Playback).
   position), with no `SEEK` after it.
 - Format reality: the receiver's documented containers are MP4, WebM and MP2T, audio
   AAC/MP3/Opus/Vorbis/FLAC/WAV (AC-3/E-AC-3 only as passthrough), and the Streamer decodes
-  H.264, HEVC Main/Main10, VP9 and AV1 up to 4K60. No MKV, no DTS. Kodi libraries are mostly MKV
-  with AC-3/DTS and PGS/SRT subtitles, so the add-on classifies every file at cast time by
-  container and, when `ffprobe` can read it, by its streams (`resources/lib/format.py`), and does
-  the least work that gets it onto the TV: cast a supported container as-is, stream-copy an MKV
-  into an MP4, or refuse the file with a message naming the codec that stops it.
-- ffmpeg is required on the library machine and never vendored. The `ffmpeg_path` setting names
-  the `ffmpeg` executable (empty = `ffmpeg` on `PATH`); `ffprobe` is taken from the same
-  directory (`ffprobe.exe` beside `ffmpeg.exe` on Windows). Without `ffprobe` the extension is
-  the only judge: an extension under `MIME_TYPES` is cast as-is (the receiver then decides) and
-  an `.mkv` is refused with a message naming ffprobe. A cast of an MKV remuxes the whole file
-  before `LOAD` (the media server takes a fixed size at construction and Range must be exact),
-  so `/cast` blocks for the copy's duration; the temp file lives in a `tempfile.mkdtemp`
-  directory removed, best effort, once the media server is closed.
-- Supported video: H.264, HEVC, VP9, VP8 (as-is only), AV1. Supported audio: AAC, AC-3, E-AC-3,
-  MP3, Opus, Vorbis (as-is only), FLAC. Stream-copyable into MP4: video H.264/HEVC/VP9/AV1,
-  audio AAC/AC-3/E-AC-3/MP3/Opus/FLAC. Supported subtitles: SRT (`subrip`) and `webvtt`, which
-  are classified only to decide remux-vs-refuse: the remux carries no subtitle track (`-sn`),
-  and a file cast as-is is never refused for its subtitles.
+  H.264, HEVC Main/Main10, VP9 and AV1 up to 4K60. Measured on the Streamer, however, its Default
+  Media Receiver also plays Matroska directly whatever the `LOAD` content type: the issue #32
+  2 h HEVC + AAC + SRT MKV, a 720p H.264/AAC MKV, and MKVs with PGS or DVD subtitles, MJPEG
+  cover-art streams, two audio tracks or 2160p HEVC HDR all played with Range and seek working
+  (`docs/cast-notes.md` → "Experiment: MKV/HEVC direct playback"). MKV is therefore cast as-is,
+  served straight from the library file like any other container: no remux, no temp copy, no
+  cache. The add-on classifies every file at cast time with `ffprobe` (when it can read it) and
+  refuses only what the TV cannot decode, with a message naming the codec.
+- `ffprobe` (installed with ffmpeg, never vendored) is used for classification and duration. The
+  `ffmpeg_path` setting names the `ffmpeg` executable (empty = `ffmpeg` on `PATH`); `ffprobe` is
+  taken from the same directory (`ffprobe.exe` beside `ffmpeg.exe` on Windows). ffmpeg itself is
+  not invoked. Without `ffprobe` the extension is the only judge: any extension in
+  `const.LIBRARY_EXTENSIONS` is cast as-is and the receiver decides.
+- Supported video: H.264, HEVC, VP9, VP8, AV1. Supported audio: AAC, AC-3, E-AC-3, MP3, Opus,
+  Vorbis, FLAC. Subtitles are not inspected: they stay in the file and the receiver renders or
+  ignores them (SRT, ASS, PGS and VobSub MKVs all played to `FINISHED`).
 
-  | Container (extension) | Video | Audio | Subtitles | Action |
-  |---|---|---|---|---|
-  | MP4, M4V, WebM, MP2T (`.mp4 .m4v .webm .ts`) — plus MOV, unchanged from today: diop's existing MP4-family guess advertised as `video/quicktime`, not a receiver-documented container | supported | none, or ≥1 supported | – (not checked) | cast as-is, `content_type_for(name)` |
-  | MKV (`.mkv`) | in the MP4-copyable set | none, or ≥1 in the MP4-copyable set | none, or ≥1 supported | remux to MP4 (`video/mp4`), first audio stream in the MP4-copyable set |
-  | any | outside the supported set (MPEG-2, VC-1, WMV3…) | – | – | refuse: video codec |
-  | any | supported | streams present, none supported (DTS, TrueHD…) | – | refuse: audio codec |
-  | MKV | supported | supported | streams present, none supported (PGS, VobSub, ASS…) | refuse: subtitle codec |
-  | MKV | VP8 video, or Vorbis-only audio | – | – | refuse: cannot be stream-copied into MP4 |
-  | MKV | in the MP4-copyable set | supported | supported | remux to MP4, subtitles dropped (`-sn`) |
-  | anything else (e.g. `.avi`) | – | – | – | refuse: unsupported file type |
-  | MKV, no `ffprobe` | – | – | – | refuse: remuxing MKV needs ffprobe |
+  | Container (extension) | Video | Audio | Action |
+  |---|---|---|---|
+  | MP4, M4V, WebM, MP2T, MOV and MKV (`.mp4 .m4v .webm .ts .mov .mkv`) — MOV is diop's MP4-family guess advertised as `video/quicktime`, not a receiver-documented container | supported | none, or ≥1 supported | cast as-is, `content_type_for(name)` (`video/x-matroska` for MKV) |
+  | any | outside the supported set (MPEG-2, VC-1, WMV3…) | – | refuse: video codec |
+  | any | supported | streams present, none supported (DTS, TrueHD…) | refuse: audio codec |
+  | anything else (e.g. `.avi`) | – | – | refuse: unsupported file type |
 
-  Cover art is skipped (`disposition.attached_pic == 1` is not the film's video stream), a file
-  with no video stream is refused, and the remux maps absolute stream indices (`-map
-  0:<index>`) so the cover cannot take the film's place. The listing shows `.mkv` files
-  (`const.LIBRARY_EXTENSIONS`) so they can be cast (remuxed) or refused there.
+  Cover art is skipped when picking the video stream (`disposition.attached_pic == 1`), a file
+  with no video stream is refused, and the listing shows `.mkv` files
+  (`const.LIBRARY_EXTENSIONS`) so they can be cast or refused there. The MKV is served with
+  `video/x-matroska`; the receiver ignored the content type in the measurements.
+- Streaming a remux was measured and rejected as an alternative (`docs/cast-notes.md` → "Can the
+  remux be streamed?"): a fragmented MP4 over a growing chunked response plays but reports a
+  growing duration with no Range/seek, floods `MEDIA_STATUS` and stalled on the real film; HLS
+  fails with AC-3; progressive MPEG-TS is rejected outright.
 
 ## Control (Yatse stays working)
 
@@ -197,10 +194,6 @@ no Play Store declaration.
 
 ## Open questions
 
-- Does the Streamer's media shell play MKV/HEVC directly (test with a real file), or only the
-  documented MP4/WebM/MP2T? `tools/cast_probe.py` runs the experiment (`--content-type`). The
-  listing no longer hides MKV — it is remuxed to MP4 — so a direct-play answer is now an
-  optimisation (skip the remux), not a gate.
 - Subtitle sidecars (SRT → WebVTT) are deferred: the receiver would need a second URL served by
   the media server, which serves exactly one file per cast.
 - Stub player: what the live check leaves — does Yatse's now-playing screen show the WAV stub's
@@ -208,6 +201,10 @@ no Play Store declaration.
   lack the art or the scrubber (the fallback would be a video-bearing stub)? And what does the
   library machine's screen show during a cast? (With the UPnP renderer bridge there is no
   on-screen OSD/scrubber at all — the stub stream would be the way to get one.)
-- PGS-only and DTS-only files are refused; transcoding them (to WebVTT / AAC) stays deferred.
+- DTS-only and TrueHD-only audio files are refused (the Streamer does not decode DTS-HD/TrueHD
+  and plain DTS decoding is unverified); transcoding them stays deferred. PGS/VobSub subtitle
+  files are no longer refused: they are cast as-is and the receiver renders or ignores the tracks.
+  One tested DTS MKV (`Green Room`) stalled on late seeks (5640 s and 5696 s of 5701 s) while
+  playing from the start and seeking to 60 s fine; its cue index is the suspected cause.
 - Remote access: iroh returns later as a second transport, or not at all?
 - More than one TV?

@@ -37,6 +37,9 @@ class DefaultTest(unittest.TestCase):
                          "device_name": "Salle de séjour", "bind_host": "",
                          "ffmpeg_path": "ffmpeg"}
         self.notifications = []
+        # Every dialog, cast_path call and notification in the order it happened.
+        self.events = []
+        self.xbmcgui.events = self.events
         self.cast_calls = []
         self.cast_reply = {"ok": True}
         self.stop_calls = 0
@@ -45,7 +48,7 @@ class DefaultTest(unittest.TestCase):
         self.listitem_art = None
         self.cast_error = None
         self.stop_error = None
-        self.patch(kodi, "notify", lambda message, time=5000: self.notifications.append(message))
+        self.patch(kodi, "notify", self.fake_notify)
         self.patch(kodi, "settings", lambda: dict(self.settings))
         self.patch(kodi, "control_json_path", lambda: "/tmp/diop-control.json")
         self.patch(kodi, "playing_target", self.fake_playing_target)
@@ -65,6 +68,10 @@ class DefaultTest(unittest.TestCase):
         setattr(module, name, value)
         self.addCleanup(setattr, module, name, original)
 
+    def fake_notify(self, message, time=5000):
+        self.notifications.append(message)
+        self.events.append(("notification", message))
+
     def fake_playing_target(self):
         return self.playing
 
@@ -79,6 +86,7 @@ class DefaultTest(unittest.TestCase):
 
     def fake_cast_path(self, control_json_path, path, title=None, start_time=0.0, duration=None):
         self.cast_calls.append((path, title, start_time, duration))
+        self.events.append(("cast_path", path))
         if self.cast_error is not None:
             raise self.cast_error
         return dict(self.cast_reply)
@@ -102,6 +110,53 @@ class DefaultTest(unittest.TestCase):
         params = {"mode": "cast", "path": path}
         params.update(extra)
         return urllib.parse.urlencode(params)
+
+    def test_cast_mode_shows_a_preparing_progress_dialog_until_the_reply(self):
+        path = self.path("first video.mp4")
+        self.run_plugin(self.cast_query(path), handle=5)
+        self.assertEqual(self.events, [
+            ("progress-create", "Diop", "Preparing first video.mp4\u2026"),
+            ("cast_path", path),
+            ("progress-close",),
+            ("notification", "Casting first video.mp4 to Salle de s\u00e9jour"),
+        ])
+        self.assertEqual(len(self.xbmcgui.progress_dialogs), 1)
+        self.assertEqual(self.xbmcgui.progress_dialogs[0].closes, 1)
+
+    def test_the_progress_dialog_names_the_title_when_there_is_one(self):
+        self.run_plugin(self.cast_query(self.path("first video.mp4"), title="A Film"), handle=5)
+        self.assertEqual(self.events[0], ("progress-create", "Diop", "Preparing A Film\u2026"))
+
+    def test_the_progress_dialog_closes_before_a_control_error_notification(self):
+        self.cast_error = control.ControlError("cannot cast first video.mp4: refused")
+        path = self.path("first video.mp4")
+        self.run_plugin(self.cast_query(path), handle=3)
+        self.assertEqual(self.events, [
+            ("progress-create", "Diop", "Preparing first video.mp4\u2026"),
+            ("cast_path", path),
+            ("progress-close",),
+            ("notification", "cannot cast first video.mp4: refused"),
+        ])
+
+    def test_cast_current_shows_the_progress_dialog_for_the_playing_title(self):
+        self.playing = {"player_id": 1, "path": "/media/movies/Film/film.mkv", "title": "Film",
+                        "start_time": 743.25}
+        self.run_plugin("mode=cast-current", handle=4)
+        self.assertEqual(self.events, [
+            ("progress-create", "Diop", "Preparing Film\u2026"),
+            ("cast_path", "/media/movies/Film/film.mkv"),
+            ("progress-close",),
+            ("notification", "Casting Film to Salle de s\u00e9jour"),
+        ])
+
+    def test_the_listing_shows_no_progress_dialog(self):
+        self.run_plugin("", handle=7)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.xbmcgui.progress_dialogs, [])
+
+    def test_stop_mode_shows_no_progress_dialog(self):
+        self.run_plugin("mode=stop", handle=8)
+        self.assertEqual(self.events, [("notification", "Stopped casting")])
 
     def test_the_listing_casts_resolved_paths_and_keeps_the_stop_item(self):
         self.run_plugin("", handle=7)

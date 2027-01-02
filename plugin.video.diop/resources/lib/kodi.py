@@ -33,6 +33,40 @@ def notify(message, time=5000):
     xbmcgui.Dialog().notification(const.ADDON_NAME, str(message), time=time)
 
 
+class BackgroundProgress:
+    """A Kodi background progress dialog shown for one blocking request (best effort)."""
+
+    def __init__(self, heading, message):
+        self._heading = heading
+        self._message = message
+        self._dialog = None
+
+    def __enter__(self):
+        try:
+            dialog = xbmcgui.DialogProgressBG()
+            dialog.create(self._heading, self._message)
+            self._dialog = dialog
+        except Exception as error:
+            self._dialog = None
+            log("diop: background progress failed: %s" % error, "debug")
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        dialog, self._dialog = self._dialog, None
+        if dialog is None:
+            return False
+        try:
+            dialog.close()
+        except Exception as error:
+            log("diop: background progress close failed: %s" % error, "debug")
+        return False
+
+
+def progress(message, heading=const.ADDON_NAME):
+    """Return a background progress dialog that shows message until its with-block exits."""
+    return BackgroundProgress(heading, message)
+
+
 def settings():
     """Read the add-on settings, with the defaults applied to blank values."""
     addon = xbmcaddon.Addon(const.ADDON_ID)

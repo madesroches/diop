@@ -1,7 +1,6 @@
 """One cast from request to teardown: media server, Cast client, state machine."""
 
 import json
-import shutil
 import threading
 import time
 
@@ -42,7 +41,6 @@ class CastSession:
         self._stub_url = None
         self._cast_paused = False
         self._mirror_lock = threading.Lock()
-        self._temp_dir = None
         self._transport_id = None
         self._session_id = None
         self._media_session_id = None
@@ -98,12 +96,9 @@ class CastSession:
 
     def _run_start(self, path, name, title, start_time, duration):
         try:
-            prepared = self._prepare(path, ffmpeg=self._ffmpeg, log=self._log_fn,
-                                     should_abort=self._abort_event.is_set)
+            prepared = self._prepare(path, ffmpeg=self._ffmpeg, log=self._log_fn)
         except format.FormatError as error:
             raise CastError(str(error))
-        with self._resource_lock:
-            self._temp_dir = prepared.temp_dir
         self._check_abort()
         content_type = prepared.content_type
         lan_ip = media_server.resolve_lan_ip(self.bind_host, self.device_host)
@@ -226,6 +221,10 @@ class CastSession:
         if self._abort_event.is_set():
             raise CastError("cast aborted")
 
+    def aborted(self):
+        """True when this session was stopped or superseded before it finished starting."""
+        return self._abort_event.is_set()
+
     def _wait(self, event, timeout):
         deadline = time.monotonic() + timeout
         while True:
@@ -314,7 +313,6 @@ class CastSession:
             server, self._media_server = self._media_server, None
             stub_server, self._stub_server = self._stub_server, None
             client, self._client = self._client, None
-            temp_dir, self._temp_dir = self._temp_dir, None
         if server is not None:
             try:
                 server.stop()
@@ -330,12 +328,6 @@ class CastSession:
                 client.close()
             except Exception as error:
                 self._log("diop: client close failed: %s" % error, "debug")
-        if temp_dir is not None:
-            try:
-                shutil.rmtree(temp_dir)
-            except Exception as error:
-                self._log("diop: could not remove the remuxed file at %s: %s" % (temp_dir, error),
-                          "debug")
 
     # Client callbacks ---------------------------------------------------------
 
@@ -533,8 +525,18 @@ class CastSession:
         self._log(message)
 
 
+class _CastAttempt:
+    """One cast call in flight: its session, identity, reply and done event."""
+
+    def __init__(self, session, identity):
+        self.session = session
+        self.identity = identity          # (path, start_time)
+        self.done = threading.Event()
+        self.result = None                # set under SessionManager._lock
+
+
 class SessionManager:
-    """Holds the single active cast session."""
+    """Holds the single active cast: a duplicate coalesces into it, another file replaces it."""
 
     def __init__(self, library_dir, device_host, bind_host="", log=None, client_factory=CastClient,
                  ffmpeg=const.DEFAULT_FFMPEG, prepare=None, roots=None, kodi_player=None):
@@ -548,50 +550,96 @@ class SessionManager:
         self._roots = roots
         self._kodi_player = kodi_player
         self._lock = threading.Lock()
-        self._cast_lock = threading.Lock()
         self._active = None
 
     def cast(self, path, title=None, start_time=0.0, duration=None):
-        """Start a cast of path at start_time, stopping the active one first."""
+        """Cast path at start_time, coalescing a duplicate or replacing the active cast."""
         name = library.display_name(path)
-        with self._cast_lock:
-            with self._lock:
-                previous = self._active
-            session = CastSession(self.library_dir, self.device_host, bind_host=self.bind_host,
-                                  log=self._log_fn, client_factory=self._client_factory,
-                                  ffmpeg=self._ffmpeg, prepare=self._prepare, roots=self._roots,
-                                  kodi_player=self._kodi_player)
-            with self._lock:
-                self._active = session
-            if previous is not None:
-                try:
-                    previous.stop()
-                except Exception as error:
-                    self._log_fn("diop: stopping the previous cast failed: %s" % error, "warning")
+        identity = (path, start_time)
+        with self._lock:
+            active = self._active
+            previous = None
+            duplicate = None
+            if active is not None and active.identity == identity and self._ongoing(active):
+                duplicate = active
+            else:
+                previous = active
+                session = CastSession(self.library_dir, self.device_host,
+                                      bind_host=self.bind_host, log=self._log_fn,
+                                      client_factory=self._client_factory, ffmpeg=self._ffmpeg,
+                                      prepare=self._prepare, roots=self._roots,
+                                      kodi_player=self._kodi_player)
+                attempt = _CastAttempt(session, identity)
+                self._active = attempt
+        if duplicate is not None:
+            self._log_fn("diop: duplicate cast of %s coalesced" % name, "info")
+            return self._join(duplicate)
+        if previous is not None:
+            self._log_fn("diop: replacing the active cast with %s" % name, "info")
             try:
-                result = session.start(path, title=title, start_time=start_time, duration=duration)
+                previous.session.stop()
             except Exception as error:
-                with self._lock:
-                    if self._active is session:
-                        self._active = None
-                self._log_fn("diop: cast of %s failed: %s" % (name, error), "error")
-                return {"ok": False, "error": str(error)}
-            result = result if isinstance(result, dict) else {}
-            return {"ok": True, "stub_url": result.get("stub_url"),
-                    "duration": result.get("duration")}
+                self._log_fn("diop: stopping the previous cast failed: %s" % error, "warning")
+        return self._run_attempt(attempt, name, path, title, start_time, duration)
+
+    def _ongoing(self, attempt):
+        """True while attempt is starting or its session is not finished (caller holds _lock)."""
+        if attempt.result is None:
+            return True
+        state = attempt.session.status().get("state")
+        return state not in (const.STATE_IDLE, const.STATE_FAILED, const.STATE_STOPPING)
+
+    def _join(self, attempt):
+        """Wait for attempt and return its outcome; a success carries no stub_url."""
+        attempt.done.wait()
+        with self._lock:
+            result = attempt.result
+        if isinstance(result, dict) and not result.get("ok"):
+            return dict(result)
+        return {"ok": True}
+
+    def _run_attempt(self, attempt, name, path, title, start_time, duration):
+        error_message = None
+        outcome = None
+        try:
+            outcome = attempt.session.start(path, title=title, start_time=start_time,
+                                            duration=duration)
+        except Exception as error:
+            error_message = str(error)
+        if error_message is None:
+            outcome = outcome if isinstance(outcome, dict) else {}
+            with self._lock:
+                if self._active is not attempt:
+                    # Superseded or stopped while finishing: its servers are already closed.
+                    attempt.result = {"ok": False, "error": "cast aborted"}
+                else:
+                    attempt.result = {"ok": True, "stub_url": outcome.get("stub_url"),
+                                      "duration": outcome.get("duration")}
+                attempt.done.set()
+            return dict(attempt.result)
+        if attempt.session.aborted():
+            self._log_fn("diop: cast of %s aborted: %s" % (name, error_message), "info")
+        else:
+            self._log_fn("diop: cast of %s failed: %s" % (name, error_message), "error")
+        with self._lock:
+            attempt.result = {"ok": False, "error": error_message}
+            if self._active is attempt:
+                self._active = None
+            attempt.done.set()
+        return {"ok": False, "error": error_message}
 
     def kodi_event(self, kind, url):
         """Forward a Kodi player event to the active cast session."""
-        with self._lock:
-            session = self._active
+        session = self._active_session()
         if session is not None:
             session.kodi_event(kind, url)
 
     def stop(self):
         """Stop the active cast, if any; return {"ok": bool, "error"?: str}."""
         with self._lock:
-            session = self._active
+            attempt = self._active
             self._active = None
+        session = attempt.session if attempt is not None else None
         if session is None:
             return {"ok": True}
         try:
@@ -603,8 +651,12 @@ class SessionManager:
 
     def status(self):
         """Return the state and file of the active cast."""
-        with self._lock:
-            session = self._active
+        session = self._active_session()
         if session is None:
             return {"state": const.STATE_IDLE, "file": None}
         return session.status()
+
+    def _active_session(self):
+        with self._lock:
+            attempt = self._active
+        return attempt.session if attempt is not None else None

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Cast a local file to a Cast receiver without Kodi.
 
-Answers the PoC's two experiments: does the Streamer play MKV/HEVC when the sender
-claims an MP4/WebM content type, and which CastMessage envelope fields does it insist on.
+Answers the PoC's experiment about which CastMessage envelope fields the Streamer insists on
+(the device plays local containers, including MKV, as-is; see `docs/cast-notes.md`).
 """
 
 import argparse
@@ -189,7 +189,8 @@ def main(argv=None):
     parser.add_argument("host", help="receiver address, for example 192.168.2.157")
     parser.add_argument("file", help="path of the file to cast")
     parser.add_argument("--content-type", default=None,
-                        help="contentType to advertise (MKV has no mime the receiver documents)")
+                        help="contentType to advertise (the Streamer ignores it; defaults to the "
+                             "file extension's type)")
     parser.add_argument("--connect-payload", choices=("full", "bare"), default="full",
                         help="CONNECT payload: full senderInfo or bare type only")
     parser.add_argument("--envelope", choices=("full", "minimal"), default="full",

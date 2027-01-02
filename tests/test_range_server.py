@@ -8,6 +8,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 "plugin.video.diop", "resources", "lib"))
 
+import const
 import media_server
 import stub
 from media_server import UNSATISFIABLE, FileSource, MediaServer, parse_range
@@ -160,7 +161,8 @@ class RangeServerTest(unittest.TestCase):
 
     def test_content_type_per_extension(self):
         cases = ((".mp4", "video/mp4"), (".m4v", "video/mp4"), (".webm", "video/webm"),
-                 (".ts", "video/mp2t"), (".mov", "video/quicktime"), (".mkv", "application/octet-stream"))
+                 (".ts", "video/mp2t"), (".mov", "video/quicktime"),
+                 (".mkv", "video/x-matroska"))
         for extension, expected in cases:
             with self.subTest(extension=extension):
                 path = self.make_file("sample" + extension, b"0123456789")
@@ -174,6 +176,14 @@ class RangeServerTest(unittest.TestCase):
                 response.read()
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.getheader("Content-Type"), expected)
+
+    def test_mkv_without_an_override_is_offered_as_matroska(self):
+        # content_type_for takes a file name (splitext reads ".mkv" alone as a hidden file).
+        self.assertEqual(const.content_type_for("film.mkv"), "video/x-matroska")
+        path = self.make_file("sample.MKV", b"0123456789")
+        server = MediaServer(path, "127.0.0.1")
+        self.assertEqual(server.content_type, "video/x-matroska")
+        self.assertEqual(server.source.content_type, "video/x-matroska")
 
     def test_explicit_content_type_override(self):
         path = self.make_file("sample.mkv", b"0123456789")
