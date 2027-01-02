@@ -158,10 +158,18 @@ on the same library file while the TV keeps fetching the media from diop's media
   `SinkProtocolInfo`), because Omega's `CMediaController` never calls
   `ConnectionManager.GetProtocolInfo` (xbmc#29239); Kodi 22 calls it, so GENA is optional there
   (behaviour measured on both).
-- Decision: #23 is unblocked as the route to Kodi-side player state; the stub-stream chain
-  (#5 → #6 → #7 → #8 → #9) stays the fallback if a real on-screen OSD/scrubber is required.
-  The renderer would live in the add-on (stdlib SSDP/GENA/SOAP, one file per concern), shipped
-  behind a setting.
+- Decision: #23 is unblocked as the route to Kodi-side player state and is the next implementation
+  issue (`tasks/upnp_renderer_bridge_plan.md`); the stub-stream chain (#5 → #6 → #7 → #8 → #9)
+  stays the fallback if a real on-screen OSD/scrubber is required. The renderer lives in the
+  add-on (stdlib SSDP/GENA/SOAP, one file per concern), shipped behind a setting.
+- Costs accepted on purpose, so neither is relitigated in implementation: Kodi's DLNA library
+  server is on whenever the bridge is (Kodi's UPnP controller refuses to start without
+  `services.upnpserver`), and turning it on is the user's job through `services.upnp`,
+  `services.upnpserver` and `services.upnpcontroller`; and the renderer implements the minimal
+  GENA subset (`SUBSCRIBE` + initial `NOTIFY` carrying `SinkProtocolInfo`) because the dev box runs
+  Kodi 21.3 Omega, which never calls `ConnectionManager.GetProtocolInfo`. diop's own media and
+  stub servers keep their one-resource-per-cast rule; the renderer's HTTP server only answers its
+  fixed description/SCPD documents and its SOAP and GENA paths.
 
 ## Android and the Play Store
 

@@ -162,7 +162,10 @@ code generation.
 ## Hard rules
 
 - **The LAN is the trust boundary.** Cast has no pairing or auth; anyone on the LAN can drive the
-  receiver. Accepted for now — do not add auth short of a design change.
+  receiver. Accepted for now — do not add auth short of a design change. The same applies to the
+  UPnP renderer bridge's SOAP control endpoints when it ships (issue #23): LAN-bound,
+  unauthenticated, and every path they name goes through `library.resolve_path()`/
+  `library.resolve_file()` below.
 - **`library.resolve_path()` is the only way a path becomes a castable file.** It rejects
   non-files, relative paths, anything containing `://`, and any real path outside an allowlisted
   root (`library_dir` or a local Kodi video source from `kodi.video_sources()`, symlinks
@@ -172,7 +175,18 @@ code generation.
   Only `GET` and `HEAD` (405 otherwise), exact path match (404 otherwise), Range supported (416
   when unsatisfiable), `start()` idempotent, closed on teardown. The media server binds the LAN
   address and serves the real file; the stub server binds `127.0.0.1` only and serves the silent
-  WAV (`stub.SilenceStub`), because only Kodi on this machine fetches it.
+  WAV (`stub.SilenceStub`), because only Kodi on this machine fetches it. This rule is about the
+  media and stub servers. The UPnP renderer bridge (issue #23,
+  `tasks/upnp_renderer_bridge_plan.md`) is not a media server: its LAN-bound HTTP server serves
+  only its fixed device-description and SCPD documents, its SOAP control paths and its GENA event
+  paths, and never serves a file.
+- **The UPnP renderer bridge deliberately turns on Kodi's DLNA library server.** Kodi's UPnP
+  controller refuses to start without `services.upnpserver`, so the bridge setting requires
+  `services.upnp`, `services.upnpserver` and `services.upnpcontroller`; Kodi then serves the
+  video library over DLNA on the LAN. That is accepted on purpose — it is the price of Kodi
+  owning a real player for a cast — and diop neither configures nor relies on that server. Do
+  not try to work around Kodi's controller/server coupling; record any change to this posture in
+  `docs/design.md` first.
 - **The control server binds `127.0.0.1` only.** The plugin reaches it via
   `control.cast_path`/`stop_cast` using the port published in
   `addon_data/plugin.video.diop/control.json`. Never expose it on the LAN.

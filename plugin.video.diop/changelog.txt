@@ -1,3 +1,5 @@
+v0.3.6
+- Version bump only: no user-visible change.
 v0.3.5
 - MKV files are cast as-is (`video/x-matroska`) straight from the library file through the Range
   media server: the `ffmpeg` remux to a temp MP4 and its temp directory are gone, so a cast no
