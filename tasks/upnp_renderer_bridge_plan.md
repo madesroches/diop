@@ -147,17 +147,20 @@ opaque to us, posted exactly as given.
 
 State under one lock: `uri`, `metadata`, `path` (the resolved local file), `title`, `duration`
 (from classification), `transport` (the last reported UPnP state), `started` (whether `Play`
-began playback for the loaded URI), `error` (the `TransportStatus` flag: `OK` /
-`ERROR_OCCURED`), `volume`, `mute`, and the subscriber table.
+began playback for the loaded URI), `pending` (the token of a cast `Play` started and whose
+`manager.cast` call has not returned yet, `None` otherwise), `error` (the `TransportStatus` flag:
+`OK` / `ERROR_OCCURED`), `position` (the `RelTime` anchor: a position in seconds and the
+`time.monotonic()` stamp playback of it began, unstamped while frozen), `volume`, `mute`, and the
+subscriber table.
 
 `SetAVTransportURI(CurrentURI, CurrentURIMetaData)`:
 
 1. Reset `error` to `OK` and remember `uri`/`metadata`/`title` — the spike's pitfall: a
    `TransportStatus` left at `ERROR_OCCURED` makes the next `PlayFile` fail in `GetTransportInfo`.
-2. Drop the previous cast's state: clear `path`/`duration` and clear `started` (the derived-state
-   table then reports `NO_MEDIA_PRESENT` for its "URI loaded, no playback started yet" row). The
-   cast itself keeps running: Kodi always follows with `Play`, which supersedes the active cast
-   through `SessionManager`.
+2. Drop the previous cast's state: clear `path`/`duration`, clear `started` and the pending
+   token, and reset the position anchor (the derived-state table then reports `NO_MEDIA_PRESENT`
+   for its "URI loaded, no playback started yet" row). The cast itself keeps running: Kodi always
+   follows with `Play`, which supersedes the active cast through `SessionManager`.
 3. Resolve the file: from the DIDL `<item id>` (base64 of the local path) through
    `library.resolve_path(roots, path)`, else from the percent-decoded last path segment of
    `CurrentURI` through `library.resolve_file(library_dir, name)`. `CurrentURI` points at Kodi's
@@ -165,18 +168,24 @@ began playback for the loaded URI), `error` (the `TransportStatus` flag: `OK` /
    Unresolvable → fault `716` Resource not found.
 
 `Play(Speed)`: `Speed` outside `1`/`1/1` → fault `717`. No resolved `path` → fault `701`
-Transition not available. If the active cast is this file and paused — `manager.status()["file"]`
-equals `library.display_name(path)` and its `state` is `paused` — → set `started`,
-`manager.resume()`, answer at once (the spike's second pitfall: a second cast closes the live
-one). Otherwise classify with
+Transition not available. If the active cast is this file and paused — `manager.status()["path"]`
+equals `path` (both are what `library.resolve_path` returned, so the comparison is of the real
+file, not the base name: a same-named file in another folder or source must not be resumed) and
+its `state` is `paused` — → set `started`, anchor the position at the value `GetPositionInfo`
+last answered, `manager.resume()`, answer at once (the spike's second pitfall: a second cast
+closes the live one). Otherwise classify with
 `format.classify(path, ffmpeg=self._ffmpeg)` right here: `REFUSE` → call `notify(plan.reason)`
 beside the log line, set `error = ERROR_OCCURED` and fault `701`, which is the measured path that
 makes Kodi show "Playback failed" beside diop's notification naming the codec.
-An accepted plan sets `started` and starts the cast on a `diop-renderer-cast` thread —
+An accepted plan sets `started`, anchors the position at `0.0`, records a fresh token in `pending`
+and starts the cast on a `diop-renderer-cast` thread —
 `manager.cast(path, title=title, start_time=0.0, duration=plan.duration, prepared=plan,
-stub=False)` — and answers `{}` at once; `GetTransportInfo` reports `TRANSITIONING` until the
-session reaches `playing`. A cast that fails later logs the error, calls `notify(message)` and
-sets `error = ERROR_OCCURED` (the derived table reports `STOPPED` from the session's `failed`
+stub=False)` — and answers `{}` at once; the thread clears `pending` in a `finally` only when the
+token is still its own, so a thread for an earlier `Play` cannot clear a newer one. Since the
+session rests at `idle` until that call reports something, `pending` is what makes
+`GetTransportInfo` report `TRANSITIONING` from the moment of `Play` rather than `STOPPED` (the
+pending row of the table below). A cast that fails later logs the error, calls `notify(message)`
+and sets `error = ERROR_OCCURED` (the derived table reports `STOPPED` from the session's `failed`
 state) so Kodi's wait ends.
 
 `Pause` answers `{}` after `manager.pause()`, and `PAUSED_PLAYBACK` comes from the derived table
@@ -185,19 +194,22 @@ once the session state reaches `paused`. `Stop` answers `{}` after `manager.stop
 derived table. Action handlers never write `transport` directly — it is the last value the derived
 table reported. `Seek(Unit, Target)`: `REL_TIME` and `ABS_TIME` (both absolute positions in the
 track), `Target` parsed as `H:MM:SS(.fff)` or plain seconds; other units → fault `710`, unparsable
-target → fault `711`, a cast with no media session yet → fault `701`; then `manager.seek(seconds)`.
+target → fault `711`, a cast with no media session yet → fault `701`; then `manager.seek(seconds)`,
+and on `ok: True` the position anchor is set to the target, stamped now when the session state is
+`playing` and unstamped otherwise (a seek while `PAUSED_PLAYBACK` must not advance).
 `Pause`/`Stop`/`Seek` turn a manager reply carrying `ok: False` into a SOAP fault `701` (log the
 error, call `notify`) instead of answering `{}`. `GetCurrentTransportActions` answers
 `Play,Pause,Stop,Seek`. `Next`/`Previous`/`SetNextAVTransportURI` → fault `701` (no queue), and
 `SetPlayMode` is fault `712` unless `NORMAL`.
 
-Derived transport state (recomputed from `manager.status()` on every `GetTransportInfo` and on the
-watch tick):
+Derived transport state (recomputed from `manager.status()` on every `GetTransportInfo`, on every
+`GetPositionInfo` and on the watch tick):
 
 | session state | reported `CurrentTransportState` |
 |---|---|
 | no URI / nothing resolved | `NO_MEDIA_PRESENT` |
 | URI loaded, no playback started yet (`started` false, whatever the session state) | `NO_MEDIA_PRESENT` |
+| `started` with a pending cast (`pending` set) and session `idle` | `TRANSITIONING` |
 | `idle`, `failed`, `stopping`, **or a cast that ended while a URI is loaded** | `STOPPED` |
 | `connecting`, `launching`, `loading` | `TRANSITIONING` |
 | `playing` | `PLAYING` |
@@ -206,12 +218,29 @@ watch tick):
 
 The `started` flag (`Play` sets it for the loaded URI, `SetAVTransportURI` clears it) is what
 separates the second row from `STOPPED` when a previous cast is still running or the session
-rests at `idle`. `GetTransportInfo` answers `CurrentTransportState` from this table,
-`CurrentTransportStatus` `OK` or `ERROR_OCCURED` from `error`, and `CurrentSpeed` `1`.
+rests at `idle`. The `pending` token (`Play` sets it before starting the cast thread, that thread
+clears it when `manager.cast` returns or raises) is what keeps the window between `Play` and the
+session's first reported state from answering `STOPPED`: while the cast is in flight the session
+still rests at `idle`, so the pending row sits above the `idle` row. `GetTransportInfo` answers
+`CurrentTransportState` from this table, `CurrentTransportStatus` `OK` or `ERROR_OCCURED` from
+`error`, and `CurrentSpeed` `1`.
+
+Position (`RelTime`): the receiver pushes no further `MEDIA_STATUS` during a cast, so the last
+reported `currentTime` is only an anchor and the renderer interpolates locally from it. The
+position anchor is `(value, stamp)`: `value` in seconds and `stamp = time.monotonic()` while the
+session state is `playing`, unstamped while it is anything else. `_position(now)` answers
+`min(value + (now - stamp), duration)` when stamped and `value` otherwise (`0` with no anchor
+and no stamp). The anchor is moved to the session's reported `current_time` whenever that value
+changes (a new `MEDIA_STATUS`), to `0.0` on `Play`, to the value `GetPositionInfo` last answered
+on resume, to the seek target on `Seek`, and it is frozen when the derived state leaves `playing`
+and re-stamped when it returns — so a pause, a pause from the TV and a seek all reset it.
+`MediaRenderer` takes `monotonic=time.monotonic` so tests drive the clock;
+`CastSession._current_time` stays the receiver's plain reported `currentTime`, and no media
+`GET_STATUS` request is added.
 
 `GetPositionInfo` answers `Track` 1, `TrackDuration` (the session's duration, else the
 classification's, `H:MM:SS`), `TrackMetaData` and `TrackURI` echoed back (Kodi's `FollowQueue`
-reads them), `RelTime` from the session's last reported `currentTime`, `AbsTime`
+reads them), `RelTime` from the position anchor (`H:MM:SS`), `AbsTime`
 `NOT_IMPLEMENTED`, `RelCount`/`AbsCount` `2147483647`. `GetMediaInfo` answers `NrTracks` 1,
 `MediaDuration`, `CurrentURI`, `CurrentURIMetaData`, empty `NextURI`/`NextURIMetaData`,
 `PlayMedium` `NETWORK`, `RecordMedium`/`WriteStatus` `NOT_IMPLEMENTED`.
@@ -228,22 +257,27 @@ changes. Nothing is mapped to the Cast receiver's volume in this issue (the volu
 
 Notifications: `start()` runs one `diop-renderer` watch thread calling `poll()` every
 `RENDERER_POLL_INTERVAL`; `poll()` recomputes the derived state and, when it changed, calls
-`notify_subscribers("AVTransport")` with the AVTransport properties. `GetTransportInfo` also
-computes it on demand from `manager.status()` — no state is held only in the watcher, so the
-answer is never stale. `stop()` ends the thread.
+`notify_subscribers("AVTransport")` with the AVTransport properties. `GetTransportInfo` and
+`GetPositionInfo` also compute on demand — one `_refresh(now)` helper shared by both and by
+`poll()` derives the transport state and re-anchors the position from one `manager.status()`
+snapshot — so no state is held only in the watcher and the answer is never stale. `stop()` ends
+the thread.
 
 ### Session and manager additions (`session.py`)
 
 - `CastSession` keeps what UPnP needs, updated under `self._lock` in `_handle_media_state`:
-  `_current_time` (`status["currentTime"]`, initial `0`), `_duration` (`status["media"]["duration"]`
-  when present, kept once known, initial `None`). `status()` (`:66`) returns `{"state", "file",
-  "current_time", "duration"}` — the control server's `/status` gains the two keys and stays a
-  valid answer. No `path` key is added: the renderer identifies its own cast by comparing
-  `status()["file"]` with `library.display_name(path)` (same-basename files collide), and
-  `SessionManager.status()`'s no-cast answer gains the same two keys:
-  `{"state": const.STATE_IDLE, "file": None, "current_time": 0, "duration": None}`.
-  The existing exact-dict `status()`/`manager.status()` assertions in `tests/test_session.py` are
-  updated along with the new cases.
+  `_current_time` (`status["currentTime"]`, initial `0` — the receiver's plain last reported value;
+  interpolating between anchors is the renderer's job, not this module's), `_duration`
+  (`status["media"]["duration"]` when present, kept once known, initial `None`), and `_path` (the
+  resolved real path `start` cast, set beside `_file`, `None` before a cast). `status()` (`:66`)
+  returns `{"state", "file", "path", "current_time", "duration"}` — the control server's loopback
+  `/status` gains the three keys and stays a valid answer. `path` is what the renderer compares to
+  identify its own cast (the `Play` resume condition): `file` is only the base name, and a paused
+  cast of a same-named file in another folder or source must not be resumed.
+  `SessionManager.status()`'s no-cast answer gains the same three keys:
+  `{"state": const.STATE_IDLE, "file": None, "path": None, "current_time": 0, "duration":
+  None}`. The existing exact-dict `status()`/`manager.status()` assertions in
+  `tests/test_session.py` are updated along with the new cases.
 - `CastSession.pause()`, `resume()`, `seek(seconds)` and `stop()` are the player surface. A new
   `_transport_request(kind, **extra)` sends one media `PAUSE`/`PLAY`/`SEEK
   {"currentTime": seconds}` request under `_mirror_lock` with `MEDIA_COMMAND_TIMEOUT`, raising
@@ -291,10 +325,10 @@ answer is never stale. `stop()` ends the thread.
 1. `const.py`: renderer name, device/service types, timeouts, the SinkProtocolInfo string.
 2. `upnp.py`: device description, SCPDs, SOAP parse/response/fault, GENA headers and property-set.
 3. `ssdp.py`: message builders and `SsdpResponder`.
-4. `session.py` + `cast.py`: position/duration in `status()`, `pause`/`resume`/`seek`,
+4. `session.py` + `cast.py`: position/duration/path in `status()`, `pause`/`resume`/`seek`,
    `prepared`/`stub` on `start`/`cast`, `SEEK` in `EXPECTED_REPLIES`.
-5. `renderer.py`: `MediaRenderer` (state, action handlers, subscribers, `poll`, watch thread) and
-   `RendererServer`.
+5. `renderer.py`: `MediaRenderer` (state, action handlers, the position anchor, subscribers,
+   `poll`, watch thread) and `RendererServer`.
 6. `kodi.py` + `settings.xml`: the `upnp_bridge` setting; `service.py`: start/stop the three
    pieces when it is on.
 7. Tests: `tests/test_upnp.py` (new), `tests/test_ssdp.py` (new), `tests/test_renderer.py` (new),
@@ -346,6 +380,13 @@ answer is never stale. `stop()` ends the thread.
   callbacks: the session stays unaware of UPnP, and `GetTransportInfo` recomputes on demand so the
   reported state never depends on the watcher. The cost is a 0.5 s poll in the service while the
   bridge is on.
+- **`RelTime` is interpolated in the renderer from a monotonic stamp** rather than polled from the
+  receiver: the receiver pushes no `MEDIA_STATUS` after a cast starts, so the position runs from
+  the last reported `currentTime` and is re-anchored on every reported value, on `Play`/resume and
+  on `Seek`. It drifts from the TV's true position by however much the receiver's clock does, which
+  is invisible in Kodi's `time`/`percentage`. The alternative, a media `GET_STATUS` every 0.5 s,
+  would add an `EXPECTED_REPLIES` entry and a request to the receiver twice a second for a
+  position no more accurate than the drift.
 
 ## Decisions
 
@@ -360,6 +401,17 @@ answer is never stale. `stop()` ends the thread.
 - The on-screen OSD/scrubber gap is accepted; the stub-stream chain `#5 → #6 → #7 → #8 → #9`
   stays the fallback if a real on-screen OSD/scrubber is ever required (recorded in
   `docs/design.md`).
+- AFK: `GetPositionInfo.RelTime` is interpolated in `MediaRenderer` from a monotonic stamp and the
+  session's reported `currentTime` anchors (re-anchored on `Play`/resume/`Seek` and on every state
+  change), so `CastSession._current_time` stays the plain reported value and no media `GET_STATUS`
+  request, `EXPECTED_REPLIES` entry or 0.5 s poll of the receiver is added.
+- AFK: The pending-cast fix is applied: `Play` records a pending token that the cast thread clears
+  when `manager.cast` returns, and the derived-state table gains `started` with a pending cast and
+  session `idle` → `TRANSITIONING`, so the window right after `Play` never answers `STOPPED`.
+- AFK: The path fix is applied: `status()` carries `"path"` (the resolved real path, `None`
+  before a cast, in `SessionManager.status()`'s no-cast answer too) and `Play`'s resume condition
+  compares `status()["path"] == path` instead of the base name, so a paused cast of a same-named
+  file in another folder or source is cast, not resumed.
 
 ## Documentation
 
@@ -381,8 +433,10 @@ answer is never stale. `stop()` ends the thread.
   paragraph (`:128-138`).
 - `docs/cast-notes.md`: fill in the implementation's own measured run — the first real
   `SetAVTransportURI`/`Play`/`GetPositionInfo` exchange with the add-on's renderer, a seek, and a
-  refused file's fault — and record anything new the Streamer or Kodi does (the spike section
-  stays as the spike).
+  refused file's fault — and record anything new the Streamer or Kodi does, including the fact
+  that the receiver pushes no further `MEDIA_STATUS` after the start of a cast (which is why
+  `RelTime` is interpolated from the last reported `currentTime`), and that the spike section
+  stays as the spike.
 - `AGENTS.md`: layout (the three modules and their dependencies: `ssdp.py`/`upnp.py` use `const`
   only, `renderer.py` uses `upnp`, `library`, `format`, `const`; `service.py` also starts the
   renderer, and its layout line (`:42-43`) is no longer just the media server and the Cast
@@ -412,21 +466,29 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   answers one M-SEARCH datagram with a unicast reply (drive the handler function directly, not the
   socket, so it runs anywhere).
 - `tests/test_renderer.py` — `MediaRenderer` against a fake manager (recording
-  `cast/pause/resume/seek/stop`, a settable `status()`) and a temp library dir:
-  `SetAVTransportURI` resolves the path from the DIDL `<item id>` base64 and from a percent-encoded
-  URI basename, resets `TransportStatus` to `OK` after a failed `Play`, and faults `716` for a name
-  outside the library, an `escape://` URI and a directory; `Play` faults `717` for a speed other
-  than 1, `701` without a URI, `701` for a refused file (a temp library file with an unsupported
-  extension such as `film.avi`, which `format.classify` refuses on the extension before probing,
-  with `notify` called with the plan's `reason`), resumes instead of re-casting when paused —
-  after which `GetTransportInfo` reports the session's `PLAYING`/`PAUSED_PLAYBACK`, not
-  `NO_MEDIA_PRESENT` — and otherwise calls `cast(path, title, 0.0, duration, prepared=…,
-  stub=False)` with the classification's values; `Pause`/`Stop`/`Seek` turn a manager reply of
-  `{"ok": False, "error": "…"}` into a SOAP fault `701` instead of `{}`; every row of the
-  derived-state table by `subTest`, including `buffering` after `playing` vs after `loading` and a
-  cast that ended while a URI is loaded; `GetPositionInfo` formats `H:MM:SS` for
-  `RelTime`/`TrackDuration`, echoes `TrackURI`/`TrackMetaData`, and answers `NOT_IMPLEMENTED` for
-  `AbsTime`; `Pause`/`Stop`/`Seek` map onto the fake manager; `Seek` faults `710` for a bad unit,
+  `cast/pause/resume/seek/stop`, a settable `status()`) and a temp library dir, with `monotonic`
+  passed in so the test drives the clock: `SetAVTransportURI` resolves the path from the DIDL
+  `<item id>` base64 and from a percent-encoded URI basename, resets `TransportStatus` to `OK`
+  after a failed `Play`, and faults `716` for a name outside the library, an `escape://` URI and a
+  directory; `Play` faults `717` for a speed other than 1, `701` without a URI, `701` for a
+  refused file (a temp library file with an unsupported extension such as `film.avi`, which
+  `format.classify` refuses on the extension before probing, with `notify` called with the plan's
+  `reason`), resumes instead of re-casting when paused — after which `GetTransportInfo` reports
+  the session's `PLAYING`/`PAUSED_PLAYBACK`, not `NO_MEDIA_PRESENT` — does *not* resume when the
+  paused cast's `status()["path"]` is a different file with the same base name (it casts the
+  selected file instead, `subTest`), and otherwise calls `cast(path, title, 0.0, duration,
+  prepared=…, stub=False)` with the classification's values; after `Play`, while the fake
+  manager's `cast` has not returned and `status()` still rests at `idle`, `GetTransportInfo`
+  answers `TRANSITIONING` (never `STOPPED`) and it follows the session's state once `cast`
+  returns; `Pause`/`Stop`/`Seek` turn a manager reply of `{"ok": False, "error": "…"}` into a
+  SOAP fault `701` instead of `{}`; every row of the derived-state table by `subTest`, including
+  the pending row, `buffering` after `playing` vs after `loading`, and a cast that ended while a
+  URI is loaded; `GetPositionInfo` formats `H:MM:SS` for `RelTime`/`TrackDuration`, echoes
+  `TrackURI`/`TrackMetaData`, and answers `NOT_IMPLEMENTED` for `AbsTime`; `RelTime` interpolates
+  — advancing on the fake clock while the session is `playing` from the reported `current_time`,
+  frozen while `paused`, re-anchored by a new `current_time`, by `Play`, by resume and by `Seek`
+  (not advancing when the seek lands in `PAUSED_PLAYBACK`), and clamped at the duration;
+  `Pause`/`Stop`/`Seek` map onto the fake manager; `Seek` faults `710` for a bad unit,
   `711` for a bad target and `701` when the manager reports no session; `GetProtocolInfo` called
   with an argument-less body (no `InstanceID`, no fault `718`) contains the wildcard and the
   per-type entries; `GetVolume`/`SetVolume`/`GetMute`/`SetMute` store and echo; `SetPlayMode`
@@ -442,8 +504,10 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   `SUBSCRIBE /evt/ConnectionManager` posting the initial `NOTIFY` (with `SinkProtocolInfo`) to a
   local listener socket, then `UNSUBSCRIBE` `200`.
 - `tests/test_session.py` — `status()` carries `current_time`/`duration` once a `MEDIA_STATUS`
-  arrives (and the existing exact-dict `status()`/`manager.status()` assertions are updated with
-  the new keys); `pause()`/`resume()`/`seek(seconds)` send media `PAUSE`/`PLAY`/`SEEK` with the
+  arrives and `path` (the resolved real path from `library.resolve_path`, `None` before a cast)
+  from `start` on (and the existing exact-dict `status()`/`manager.status()` assertions are
+  updated with the new keys, including the no-cast answer's `"path": None`);
+  `pause()`/`resume()`/`seek(seconds)` send media `PAUSE`/`PLAY`/`SEEK` with the
   current `mediaSessionId` and `SEEK`'s `currentTime`, raise `CastError` before the `LOAD` reply,
   and `SessionManager`'s wrappers answer `{"ok": False, "error": …}` without a loaded cast and
   `{"ok": False, "error": …}` when the forwarded call raises `CastError`;
@@ -485,22 +549,4 @@ controller and the physical receiver:
 
 ## Open Questions
 
-- **`GetPositionInfo.RelTime` never advances** (`MediaRenderer` → `GetPositionInfo`, and
-  `CastSession._current_time`): the receiver pushes no further `MEDIA_STATUS` during a cast, so the
-  last reported `currentTime` stays frozen and Kodi's `time`/`percentage` never move. Decide the
-  position source: interpolate from a play-start monotonic stamp plus `currentTime` anchors (reset
-  on pause/seek), inside `MediaRenderer` or `CastSession`, or have the watch thread poll media
-  `GET_STATUS` (a new `EXPECTED_REPLIES` entry and a ~0.5 s request to the receiver).
-- **The derived-state table answers `STOPPED` in the window right after `Play`**: its `idle` row
-  contradicts the plan's own claim that `GetTransportInfo` reports `TRANSITIONING` until the cast
-  reaches `playing`. Decide whether to apply the fix: add a cast-requested/pending flag set by
-  `Play` (cleared when the session reports a state or the cast fails or ends) and an explicit
-  table row — `started` with a pending cast and session `idle` → `TRANSITIONING` — so the window
-  never reports `STOPPED`.
-- **`Play` identifies the running cast by base name** (`Play(Speed)` resume condition, and
-  `SessionManager.status()`): a paused cast of a same-named file in another folder or source is
-  resumed instead of casting the selected file, and `## Decisions` does not record the collision.
-  Decide whether to apply the fix: either carry the resolved real path in `status()` (a key the
-  plan currently declines to add) and compare that in the renderer, or record the collision and
-  its consequence (a `Play` on a colliding file resumes the other file's cast) as an explicit
-  accepted risk in `## Decisions`.
+- None.
