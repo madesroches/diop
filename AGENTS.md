@@ -25,7 +25,9 @@ code generation.
   `.diop-build` marker, so never point `--out` at a directory you care about.
 - Release gate: `python3 tools/check_release.py vX.Y.Z` — prints the version; fails unless the tag
   matches `plugin.video.diop/addon.xml`'s version *and* the first non-empty line of
-  `plugin.video.diop/changelog.txt`.
+  `plugin.video.diop/changelog.txt`. With no tag argument it checks the tag implied by
+  `addon.xml`'s version (`v` + the version), which is what the Release workflow runs on a `main`
+  push.
 - Cast one file without Kodi (live debugging): `python3 tools/cast_probe.py <host> <file>`
   (`--content-type`, `--connect-payload full|bare`, `--envelope full|minimal`,
   `--start-time SECONDS`).
@@ -82,8 +84,10 @@ code generation.
   facts, experiment placeholders), `archive/` (superseded iroh design; do not build against it).
 - `tasks/`, `tasks/completed/` — design plans `<slug>_plan.md`; completed ones are moved to
   `tasks/completed/`, and each carries a `**GitHub Issue**: <url>` line for PR linking.
-- `.github/workflows/` — `ci.yml` (PRs, pushes to `main`, dispatch: tests + `build_repo.py`) and
-  `release.yml` (on `v*` tags: `check_release.py`, tests, build, deploy GitHub Pages).
+- `.github/workflows/` — `ci.yml` (pull requests and dispatch: tests + `build_repo.py`) and
+  `release.yml` (pushes to `main`, `v*` tags, dispatch: `check_release.py`, tests, build, then on a
+  branch run creates and pushes the `vX.Y.Z` tag when it does not exist yet, and deploys GitHub
+  Pages).
 
 ## Conventions
 
@@ -139,8 +143,9 @@ code generation.
   `plugin.video.diop/addon.xml` plus the matching `vX.Y.Z` entry at the **top** of
   `plugin.video.diop/changelog.txt` — so the copy installed in Kodi sees a newer version and
   auto-updates on the next repository refresh while testing (`RealRepoCheckReleaseTest` asserts
-  the repo satisfies `check_release.py`). Merging publishes nothing; only a `v*` tag deploys the
-  Pages site.
+  the repo satisfies `check_release.py`). Merging publishes: on the `main` push the Release
+  workflow tags `vX.Y.Z` from `addon.xml` and deploys the Pages site, so a version that was not
+  bumped fails the release (the tag already points at an older commit) instead of republishing.
 - If `repository.diop/addon.xml`'s version changes, update the `repository.diop-X.Y.Z.zip` filename
   in `README.md`'s install steps in the same PR (see `README.md` → Releasing).
 - `.gitattributes` forces LF line endings for text files.
@@ -174,5 +179,6 @@ code generation.
   deliberate; keep it.
 - **`repository.*` add-ons are never listed in `addons.xml`** — only their zips are linked from
   `index.html`.
-- **Never rely on pushing to `main` to publish.** Only a `v*` tag runs `release.yml`, and the tag
-  must pass `tools/check_release.py` first.
+- **A merge to `main` publishes the add-on.** The Release workflow derives `vX.Y.Z` from
+  `plugin.video.diop/addon.xml` and must pass `tools/check_release.py` (version and changelog
+  entry) before it tags, builds and deploys; never publish an untagged or mismatched version.

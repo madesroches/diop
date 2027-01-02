@@ -126,13 +126,15 @@ A keymap — `special://profile/keymaps/diop.xml` — that flips the playing ite
 2. When `repository.diop/addon.xml`'s `version` changes, update the `repository.diop-X.Y.Z.zip`
    filename in the install steps above to match: the build names the zip from that version and
    clears `dist/`, so the old filename stops existing.
-3. Merge the pull request to `main`.
-4. Tag the merge commit and push the tag:
-   `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. Merge the pull request to `main` — that is the release, no tag push is needed.
 
-The Release workflow checks the tag against `addon.xml` and the changelog, runs the tests, builds
-the repository and deploys it to GitHub Pages; Kodi then offers the update. Pushing to `main`
-without a tag only runs the tests and the build, so an untagged version is never published.
+On the merge the Release workflow derives the version from `addon.xml` (`tools/check_release.py`
+with no argument), fails if the changelog's newest entry is another version, runs the tests,
+builds the repository, creates and pushes the `vX.Y.Z` tag, and deploys it to GitHub Pages; Kodi
+then offers the update. A merge whose version is already tagged on an older commit fails, which is
+what happens when a pull request forgot to bump the version. Pushing a `v*` tag by hand still runs
+the same workflow with that tag as the version to check, so an old release can be republished; the
+workflow can also be started by hand (Actions → Release → Run workflow) to republish `main`.
 
 ## What it is
 
