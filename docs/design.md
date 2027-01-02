@@ -26,11 +26,14 @@ model; the add-on works around them rather than solving them (see Playback).
   state so a remote (Yatse) works. One add-on with three entry points: the plugin source
   (`default.py`) for the listing and the cast/stop actions, the context-menu script (`context.py`)
   for "Play on the living-room TV", and a service (`service.py`, started at Kodi startup) that owns
-  the media HTTP server and the Cast session. They talk over a loopback-only HTTP control server
+  the media HTTP server and the Cast session — and, with the optional `upnp_bridge` setting on, the
+  LAN UPnP renderer server and its SSDP responder (see "UPnP renderer bridge" below). They talk
+  over a loopback-only HTTP control server
   (`127.0.0.1:0`) whose port the service publishes in
   `addon_data/plugin.video.diop/control.json`: `/cast` takes a path, an optional title and an
   optional resume offset and blocks until the receiver acknowledges `LOAD` (or fails), so Kodi can
-  tell the user whether the cast started.
+  tell the user whether the cast started; `/status` reports the active cast's state, file, real
+  path, last reported position and duration.
 - **TV**: Google TV Streamer running the built-in Cast Default Media Receiver. Nothing is
   installed or modified on it.
 - The picture is on the TV only; the library machine does not decode the video (see Control).
@@ -74,10 +77,11 @@ model; the add-on works around them rather than solving them (see Playback).
   being cast. No loopback on the TV, no relay of bytes through Kodi.
 - Cast session: Default Media Receiver (`CC1AD845`); `LOAD` with `contentId` = the LAN URL,
   then `PLAY` / `PAUSE` / `SEEK` / `STOP` on the media transport. The add-on sends `LOAD`,
-  `STOP` and — mirrored from the stub player — media `PLAY` and `PAUSE`; `SEEK` is not mirrored
-  yet. `LOAD` carries the resume offset in `currentTime` (0 unless the caller asked for one:
-  `mode=cast`'s `start_time` or `mode=cast-current`, which reads Kodi's `Player.GetProperties`
-  position), with no `SEEK` after it.
+  `STOP`, media `PLAY`/`PAUSE` mirrored from Kodi's stub player, and media `SEEK` from the UPnP
+  renderer bridge's `Seek` action. `LOAD` carries the resume offset in `currentTime` (0 unless the
+  caller asked for one: `mode=cast`'s `start_time` or `mode=cast-current`, which reads Kodi's
+  `Player.GetProperties` position), with no `SEEK` after it. `cast.EXPECTED_REPLIES` pins `LOAD`,
+  `STOP`, `PLAY`, `PAUSE` and `SEEK` to a `MEDIA_STATUS` reply.
 - Format reality: the receiver's documented containers are MP4, WebM and MP2T, audio
   AAC/MP3/Opus/Vorbis/FLAC/WAV (AC-3/E-AC-3 only as passthrough), and the Streamer decodes
   H.264, HEVC Main/Main10, VP9 and AV1 up to 4K60. Measured on the Streamer, however, its Default
@@ -128,21 +132,23 @@ model; the add-on works around them rather than solving them (see Playback).
   behaves as before, logged at `info`.
 - The UPnP renderer bridge below is the other way to give Kodi a player (JSON-RPC state works,
   on-screen OSD/scrubber does not).
-- What is mirrored today: the cast's `PAUSED` pauses Kodi's stub (`Player.PlayPause`), `PLAYING`
-  after a pause resumes it, and the cast's `IDLE`, `stop()` or a lost connection stops Kodi's
-  player; in the other direction Kodi's stub starting/resuming while the cast is paused sends
-  media `PLAY`, its pausing sends media `PAUSE`, and the stub stopping or ending stops the cast
-  (receiver `STOP`). Every bridge action first checks `Player.GetItem`'s `file` against the stub
-  URL, so an unrelated Kodi playback can never be stopped. **Deferred:** seek mirroring (Kodi's
-  scrubber moves the stub, the TV does not follow) and drift correction between the two clocks;
-  `KodiPlayerBridge` is the seam both would hang off.
+- What is mirrored today with the stub player: the cast's `PAUSED` pauses Kodi's stub
+  (`Player.PlayPause`), `PLAYING` after a pause resumes it, and the cast's `IDLE`, `stop()` or a
+  lost connection stops Kodi's player; in the other direction Kodi's stub starting/resuming while
+  the cast is paused sends media `PLAY`, its pausing sends media `PAUSE`, and the stub stopping or
+  ending stops the cast (receiver `STOP`). Every bridge action first checks `Player.GetItem`'s
+  `file` against the stub URL, so an unrelated Kodi playback can never be stopped. **Deferred:**
+  seek mirroring for the stub (Kodi's scrubber moves the stub, the TV does not follow) and drift
+  correction between the two clocks; `KodiPlayerBridge` is the seam both would hang off. Seek
+  mirroring exists only through the UPnP renderer bridge, whose `Seek` action sends media
+  `SEEK` to the receiver.
 - Rejected: letting Kodi play the real file too. It gives perfect player state for free, but the
   library machine would decode and render the video beside the TV, and the two clocks still drift.
 
-## UPnP renderer bridge (issue #24: pass)
+## UPnP renderer bridge (implemented, issue #23)
 
 Measured on Kodi 21.3 (Omega) and 22.0-RC2 (Piers nightly), see `cast-notes.md` → "Spike: minimal
-UPnP MediaRenderer on Kodi (issue #24)" for the payloads and timings: a throwaway renderer (SSDP
+UPnP MediaRenderer on Kodi (issue #24)" for the payloads and timings: a minimal renderer (SSDP
 + device description + AVTransport:1/ConnectionManager:1/RenderingControl:1 SCPDs + SOAP + GENA)
 is discovered as a remote player ("Diop (living-room TV)"), picked by a `playercorefactory.xml`
 rule by name (or "Play using…"), and its `SetAVTransportURI`/`Play` drives the diop `CastSession`
@@ -154,14 +160,26 @@ on the same library file while the TV keeps fetching the media from diop's media
   cast-side pause/stop reaches Kodi. No stub stream, no video through Kodi, no forked Kodi.
 - What it does not give: an on-screen Kodi OSD or scrubber. `CUPnPPlayer` leaves the GUI on the
   Home window (only the skin's "now playing" label; `VideoOSD` never initialises).
-- Omega extra: the renderer has to implement GENA (SUBSCRIBE + initial NOTIFY carrying
-  `SinkProtocolInfo`), because Omega's `CMediaController` never calls
-  `ConnectionManager.GetProtocolInfo` (xbmc#29239); Kodi 22 calls it, so GENA is optional there
-  (behaviour measured on both).
-- Decision: #23 is unblocked as the route to Kodi-side player state; the stub-stream chain
-  (#5 → #6 → #7 → #8 → #9) stays the fallback if a real on-screen OSD/scrubber is required.
-  The renderer would live in the add-on (stdlib SSDP/GENA/SOAP, one file per concern), shipped
-  behind a setting.
+- Implemented in `resources/lib/ssdp.py` (announcements + M-SEARCH answers), `upnp.py` (device
+  description, SCPDs, SOAP and GENA payloads) and `renderer.py` (`MediaRenderer` and
+  `RendererServer`), started by the service when the `upnp_bridge` setting is on and off by
+  default. The renderer's HTTP server only answers its fixed description/SCPD documents and its
+  SOAP and GENA paths, never a file; the media and stub servers keep their one-resource-per-cast
+  rule.
+- GENA is part of the implementation, not optional: Omega's `CMediaController` never calls
+  `ConnectionManager.GetProtocolInfo` (xbmc#29239), so `SinkProtocolInfo` reaches Kodi only through
+  the `ConnectionManager` initial `NOTIFY` of a `SUBSCRIBE`. Kodi 22 calls `GetProtocolInfo`, so
+  GENA is redundant there (behaviour measured on both).
+- Costs accepted on purpose, so neither is relitigated: Kodi's DLNA library server is on whenever
+  the bridge is (Kodi's UPnP controller refuses to start without `services.upnpserver`), and
+  turning it on is the user's job through `services.upnp`, `services.upnpserver` and
+  `services.upnpcontroller`; and the renderer implements the minimal GENA subset (`SUBSCRIBE` +
+  initial `NOTIFY` carrying `SinkProtocolInfo`). The stub-stream chain (#5 → #6 → #7 → #8 → #9)
+  stays the fallback whenever a real on-screen OSD/scrubber is required.
+- `RelTime` is interpolated in the renderer from a monotonic stamp and the session's last
+  reported `currentTime` (the receiver pushes no further `MEDIA_STATUS` during a cast), re-anchored
+  on `Play`, on resume, on `Seek` and on every newly reported `currentTime`; no media `GET_STATUS`
+  poll is added.
 
 ## Android and the Play Store
 

@@ -304,13 +304,13 @@ class CastClientTest(unittest.TestCase):
         with self.assertRaises(CastError):
             client.connect()
 
-    def test_play_and_pause_expect_a_media_status_reply(self):
-        for kind in ("PLAY", "PAUSE"):
+    def test_play_pause_and_seek_expect_a_media_status_reply(self):
+        for kind in ("PLAY", "PAUSE", "SEEK"):
             with self.subTest(kind=kind):
                 self.assertEqual(EXPECTED_REPLIES[(const.NS_MEDIA, kind)], ("MEDIA_STATUS",))
 
-    def test_play_and_pause_accept_the_matching_media_status_reply(self):
-        for kind in ("PLAY", "PAUSE"):
+    def test_play_pause_and_seek_accept_the_matching_media_status_reply(self):
+        for kind in ("PLAY", "PAUSE", "SEEK"):
             with self.subTest(kind=kind):
                 client, sock, statuses, _, _ = self.make_client()
 
@@ -329,9 +329,10 @@ class CastClientTest(unittest.TestCase):
                 self.assertEqual(reply["type"], "MEDIA_STATUS")
                 self.assertEqual(sock.payloads()[0]["mediaSessionId"], 7)
 
-    def test_play_and_pause_a_wrong_reply_type_raise_a_cast_error_naming_the_type(self):
+    def test_play_pause_and_seek_a_wrong_reply_type_raise_a_cast_error_naming_the_type(self):
         for kind, reply in (("PLAY", {"type": "PLAY_ERROR", "reason": "INVALID_PARAMS"}),
                             ("PAUSE", {"type": "PAUSE_ERROR"}),
+                            ("SEEK", {"type": "SEEK_ERROR", "reason": "INVALID_REQUEST"}),
                             ("PAUSE", {"type": "RECEIVER_STATUS", "status": {}})):
             with self.subTest(kind=kind, reply=reply["type"]):
                 client, sock, _, _, _ = self.make_client()

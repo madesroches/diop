@@ -57,6 +57,12 @@ def install():
         def getSetting(self, name):
             return xbmcaddon.settings.get(name, "")
 
+        def getSettingBool(self, name):
+            value = xbmcaddon.settings.get(name, False)
+            if isinstance(value, str):
+                return value.strip().lower() in ("true", "1", "yes")
+            return bool(value)
+
     xbmcaddon.Addon = Addon
 
     xbmcgui = sys.modules.setdefault("xbmcgui", types.ModuleType("xbmcgui"))

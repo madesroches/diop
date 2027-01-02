@@ -484,6 +484,51 @@ once (volume sync), and `Stop` three times on close. Never `GetDeviceCapabilitie
   `SetAVTransportURI` has to reset the status to `OK`. (Platinum validates SOAP argument values
   against the SCPD's `allowedValueList`, so spellings there have to match what is returned.)
 
+### Implementation run: the add-on's renderer (issue #23)
+
+The add-on now ships that renderer (`resources/lib/ssdp.py`, `upnp.py`, `renderer.py`, behind the
+`upnp_bridge` setting); the spike section above stays as the spike. What the add-on does
+differently from the scratch script, and what is still to be measured with it:
+
+- Discovery: the responder binds UDP `:1900` with `SO_REUSEADDR` (and `SO_REUSEPORT` where it
+  exists) so it shares the port with Kodi's own UPnP server, joins `239.255.255.250` on the LAN
+  interface and sends `ssdp:alive` at start and every 20 s (`const.RENDERER_ALIVE_INTERVAL`);
+  `ssdp:byebye` goes out on service stop. The HTTP server binds the LAN address on an ephemeral
+  port, so `LOCATION` changes on every Kodi start and the 20 s alive re-announces it.
+- The device's UDN is `uuid.uuid5(uuid.NAMESPACE_DNS, socket.gethostname() + ":plugin.video.diop")`,
+  stable across restarts; `friendlyName` is the fixed `Diop (living-room TV)`, which is what a
+  `playercorefactory.xml` rule matches.
+- `SetAVTransportURI` resolves the library file from the DIDL `<item id>` (base64 of the local
+  path) through `library.resolve_path(roots)`, else from the percent-decoded last path segment of
+  `CurrentURI` through `library.resolve_file(library_dir, name)`. An `escape://`, `file://` or any
+  other non-http URI names no library file and gets SOAP fault 716, as does a file outside the
+  allowlisted roots or a directory.
+- `Play` classifies in place with `format.classify` so a refused codec answers SOAP fault 701 (the
+  measured path that makes Kodi show "Playback failed" beside diop's notification) and then starts
+  the cast on a worker thread with `stub=False`: the bridge gives Kodi a real player, so no stub
+  stream is served and no stub line is logged.
+- `GetTransportInfo` derives `CurrentTransportState` from `SessionManager.status()` on every call
+  and on the 0.5 s watch tick (`const.RENDERER_POLL_INTERVAL`), never from a cached value; a `Play`
+  whose cast is still in flight reports `TRANSITIONING` (never `STOPPED`) while the session rests at
+  `idle`.
+- `GetPositionInfo.RelTime` is interpolated in the renderer from the session's last reported
+  `currentTime` and a monotonic stamp, re-anchored on `Play`, on resume, on `Seek` and on every
+  newly reported `currentTime`, and clamped at the duration. The receiver pushes no further
+  `MEDIA_STATUS` after the start of a cast (measured: no `currentTime > 0` status during a 35 s
+  cast, see "Measurements" above), so the only alternative would be a media `GET_STATUS` poll; none
+  is added, `CastSession._current_time` stays the receiver's plain reported value, and no
+  `EXPECTED_REPLIES` entry was added for it.
+- `Seek` (`REL_TIME` and `ABS_TIME`) sends media `SEEK {"mediaSessionId": ..., "currentTime":
+  seconds}`; `cast.EXPECTED_REPLIES` pins `SEEK` to `("MEDIA_STATUS",)`. The receiver's answering
+  `MEDIA_STATUS` carries the new `currentTime`, which re-anchors the renderer's position.
+- GENA: a `SUBSCRIBE` gets a `SID`, a `TIMEOUT: Second-1800`, and an initial `NOTIFY` (`SEQ: 0`)
+  with every evented variable of that service — including `SinkProtocolInfo`, which is the only way
+  Omega learns the sink list. Later property changes go out on `poll()` with incrementing `SEQ`.
+
+The live run of the add-on's own renderer (Kodi 21.3 Omega, TV `192.168.2.157`) is still to be
+recorded: its measurements come from the plan's Manual Verification steps
+(`tasks/upnp_renderer_bridge_plan.md`), and nothing is filled in from memory.
+
 ### Kodi 22 nightly: how to run it without touching the 21.3 profile
 
 The Windows installer (`KodiSetup-…-Piers-x64.exe`, 75 MB) extracts with 7-Zip into a scratch

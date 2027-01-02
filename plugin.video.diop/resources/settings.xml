@@ -6,5 +6,6 @@
         <setting id="device_name" type="text" label="Device name" default="Salle de séjour" />
         <setting id="bind_host" type="text" label="Bind host (empty = detect the LAN address toward the device)" default="" />
         <setting id="ffmpeg_path" type="text" label="Path to the ffmpeg executable; ffprobe is taken from its directory (empty = ffmpeg on PATH)" default="" />
+        <setting id="upnp_bridge" type="bool" label="UPnP renderer bridge (Kodi's settings services.upnp, services.upnpserver and services.upnpcontroller must be on; this turns on Kodi's DLNA library server on the LAN)" default="false" />
     </category>
 </settings>

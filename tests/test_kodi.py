@@ -13,6 +13,7 @@ import fake_xbmc  # noqa: E402
 fake_xbmc.install()
 
 import kodi  # noqa: E402
+import const  # noqa: E402
 
 
 STUB_URL = "http://127.0.0.1:54321/0123456789abcdef0123456789abcdef/stub.wav"
@@ -224,6 +225,40 @@ class KodiTest(unittest.TestCase):
         item = object()
         kodi.play_item("http://127.0.0.1:1/token/stub.wav", item)
         self.assertEqual(self.xbmc.played, [("http://127.0.0.1:1/token/stub.wav", item)])
+
+
+class SettingsTest(unittest.TestCase):
+    def setUp(self):
+        self.xbmc = fake_xbmc.install()
+        self.addon = sys.modules["xbmcaddon"]
+        self.addon.settings = {}
+
+    def test_settings_reads_the_upnp_bridge_switch(self):
+        self.assertIs(kodi.settings()["upnp_bridge"], False)
+        for value in (True, "true", "1", "yes"):
+            with self.subTest(value=value):
+                self.addon.settings = {"upnp_bridge": value}
+                self.assertIs(kodi.settings()["upnp_bridge"], True)
+        self.addon.settings = {"upnp_bridge": "false"}
+        self.assertIs(kodi.settings()["upnp_bridge"], False)
+
+    def test_settings_applies_the_defaults_and_keeps_the_configured_values(self):
+        self.addon.settings = {"library_dir": "/media/movies", "device_host": "",
+                               "device_name": "", "bind_host": "", "ffmpeg_path": ""}
+        settings = kodi.settings()
+        self.assertEqual(settings["library_dir"], "/media/movies")
+        self.assertEqual(settings["device_host"], const.DEFAULT_DEVICE_HOST)
+        self.assertEqual(settings["device_name"], const.DEFAULT_DEVICE_NAME)
+        self.assertEqual(settings["bind_host"], "")
+        self.assertEqual(settings["ffmpeg_path"], const.DEFAULT_FFMPEG)
+        self.assertIs(settings["upnp_bridge"], False)
+        self.addon.settings = {"device_host": "10.0.0.5", "device_name": "TV",
+                               "bind_host": "10.0.0.1", "ffmpeg_path": "/opt/ffmpeg"}
+        settings = kodi.settings()
+        self.assertEqual(settings["device_host"], "10.0.0.5")
+        self.assertEqual(settings["device_name"], "TV")
+        self.assertEqual(settings["bind_host"], "10.0.0.1")
+        self.assertEqual(settings["ffmpeg_path"], "/opt/ffmpeg")
 
 
 class ListItemTargetTest(unittest.TestCase):

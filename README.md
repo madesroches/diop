@@ -15,8 +15,9 @@ subtitle tracks), so no remux or copy runs on the library machine. Files the TV 
 (other video codecs, DTS-only or TrueHD-only audio) are refused with a message naming the codec.
 While a cast runs Kodi keeps a silent stub player for the item — its title, art and duration — so
 a remote such as Yatse sees it as now playing, and pause/resume/stop mirror between Kodi and the
-cast; seeking is not mirrored yet. A cast whose duration is unknown (no `ffprobe` and no listitem
-duration) has no Kodi player. No discovery yet.
+cast; seek mirroring and a real Kodi player come from the optional UPnP renderer bridge below. A
+cast whose duration is unknown (no `ffprobe` and no listitem duration) has no Kodi player. The TV
+itself is configured by address (no discovery of the Streamer yet).
 The design lives in [docs/design.md](docs/design.md); the Cast protocol facts and the measurements
 are in [docs/cast-notes.md](docs/cast-notes.md).
 
@@ -61,11 +62,13 @@ install from the repository.
 ### Configure and cast (both paths)
 
 1. Enable the add-on in Kodi (Settings → Add-ons → My add-ons → Video add-ons → Diop). Enabling it
-   also enables its service, which owns the media HTTP server and the Cast session.
+   also enables its service, which owns the media HTTP server and the Cast session — and, with
+   `upnp_bridge` on, the LAN UPnP renderer server and its SSDP responder.
 2. In the add-on settings set `library_dir` to the directory holding the videos, and check
    `device_host` (`192.168.2.157`) and `device_name` (`Salle de séjour`). `bind_host` is only
-   needed on a machine with several network interfaces, and `ffmpeg_path` only when `ffprobe` is
-   not on `PATH` (it is taken from the `ffmpeg` executable's directory; ffmpeg itself is not run).
+   needed on a machine with several network interfaces, `ffmpeg_path` only when `ffprobe` is
+   not on `PATH` (it is taken from the `ffmpeg` executable's directory; ffmpeg itself is not run),
+   and `upnp_bridge` is the optional UPnP renderer bridge described below.
 3. Restart Kodi. The service reads the settings once at startup, so a settings change needs a
    restart.
 4. Open Video add-ons → Diop, pick a file. "Stop casting" is the first item of the listing.
@@ -80,6 +83,43 @@ flight instead of restarting it, and casting another file replaces the active ca
 
 `python3 tools/cast_probe.py <host> <file>` casts one file without Kodi, for debugging the receiver
 (`--content-type`, `--connect-payload full|bare`, `--envelope full|minimal`, `--start-time SECONDS`).
+
+## UPnP renderer bridge (optional)
+
+Instead of the silent stub player, the add-on can give Kodi a real player for a cast: with
+`upnp_bridge` on, the service also announces a UPnP MediaRenderer named
+`Diop (living-room TV)` over SSDP on the LAN, and Kodi's own UPnP controller discovers it as a
+remote player. A cast through it still sends the TV the library file from the add-on's media
+server; what changes is that Kodi now owns a live player: `Player.GetActivePlayers` reports
+`playertype: remote`, `Player.GetProperties` (time, totaltime, percentage, speed) follows the
+cast, pause, seek and stop work from both Kodi and the cast, and `Player.GetItem.file` — what
+`xbmc.Player().getPlayingFile()` returns — is the item path. No stub stream is involved.
+
+1. Settings → Services → UPnP: enable UPnP support (`services.upnp`), UPnP server
+   (`services.upnpserver`) and UPnP controller (`services.upnpcontroller`). Kodi's controller
+   refuses to start without its server, so the bridge deliberately turns Kodi's DLNA library
+   server on: Kodi then serves your video library over DLNA on the LAN. diop neither configures
+   nor relies on that server.
+2. In the add-on settings enable `upnp_bridge` and restart Kodi. `kodi.log` then shows
+   `created player Diop (living-room TV)` and one
+   `diop: UPnP renderer bridge on, "Diop (living-room TV)" at http://<lan-ip>:<port>/dd.xml` line.
+3. Route videos to it either per item with Kodi's **Play using…** menu, or for everything with a
+   rule in `userdata/playercorefactory.xml` (diop ships none):
+
+```xml
+<playercorefactory>
+    <rules name="diop">
+        <rule name="diop upnp renderer" video="true" filename=".*" player="Diop (living-room TV)" />
+    </rules>
+</playercorefactory>
+```
+
+The player name is fixed (`Diop (living-room TV)`) because the rule matches it. Known limits:
+
+- No on-screen Kodi OSD or scrubber: the UPnP player is a remote player, so Kodi's GUI stays on
+  the Home window (the skin's "now playing" label still shows the item). Yatse's and JSON-RPC's
+  transport controls and times work.
+- The renderer is announced on the LAN, not the Streamer: the TV is still chosen by `device_host`.
 
 ## Triggers
 
@@ -144,17 +184,20 @@ workflow can also be started by hand (Actions → Release → Run workflow) to r
 A Kodi video add-on on the machine that holds the library. It serves the video over the home LAN
 and casts it to the Google TV Streamer's built-in receiver, so the TV plays it directly: no
 account, no cloud, no server in the middle. The goal is that Yatse and Kodi's own remote keep
-working as if the video were playing locally: Kodi plays a silent stub of the item's real duration
-(local to the library machine, never the video itself), so a remote sees a player with its title,
-art and scrubber, and pause/resume/stop mirror between Kodi and the cast. Seeking is not mirrored
-yet, and a cast whose duration is unknown keeps no Kodi player.
+working as if the video were playing locally. Two ways to give Kodi a player: a silent stub of
+the item's real duration (local to the library machine, never the video itself), so a remote sees
+a player with its title, art and scrubber, with pause/resume/stop mirrored between Kodi and the
+cast; or the optional UPnP renderer bridge above, where Kodi's UPnP controller discovers the
+add-on as a remote player, so seek, position, duration and the playing file all follow the cast —
+with no on-screen Kodi OSD or scrubber. A cast whose duration is unknown keeps no Kodi player
+unless the bridge is on.
 
 ## Follow-up work
 
-- Player-state mirroring: seek (Kodi's scrubber → the Cast session and back) and drift
-  correction between the stub and the TV.
+- Drift correction between the stub player and the TV; an on-screen OSD/scrubber for the remote
+  (UPnP) player.
 - Transport controls (play/pause/seek) in the add-on's own listing.
-- Discovery of the device (mDNS), subtitles, more than one TV.
+- Discovery of the Streamer (mDNS), subtitles, more than one TV.
 
 Earlier iroh-based design (remote access, custom Android TV app):
 [docs/archive/design-iroh.md](docs/archive/design-iroh.md).

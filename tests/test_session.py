@@ -135,6 +135,8 @@ class FakeCastClient:
         if key == (const.NS_MEDIA, "PAUSE"):
             return {"type": "MEDIA_STATUS",
                     "status": [{"mediaSessionId": 99, "playerState": "PAUSED"}]}
+        if key == (const.NS_MEDIA, "SEEK"):
+            return {"type": "MEDIA_STATUS", "status": []}
         if key == (const.NS_RECEIVER, "STOP"):
             return self.default_receiver_stop_reply
         if key == (const.NS_RECEIVER, "LAUNCH"):
@@ -191,6 +193,21 @@ class SessionCase(unittest.TestCase):
     def path(self, name):
         """The absolute path of a file inside the temp library directory."""
         return os.path.join(self.tmpdir, name)
+
+    def real_path(self, name):
+        """The real path library.resolve_path returns for a file of the temp library directory."""
+        return os.path.realpath(os.path.join(self.tmpdir, name))
+
+    def cast_status(self, state, name, current_time=0, duration=None):
+        """The exact status() dict of a session that cast name (None when nothing was cast)."""
+        return {"state": state, "file": name,
+                "path": self.real_path(name) if name else None,
+                "current_time": current_time, "duration": duration}
+
+    def idle_status(self):
+        """The exact status() dict of a session no cast ever ran in."""
+        return {"state": const.STATE_IDLE, "file": None, "path": None, "current_time": 0,
+                "duration": None}
 
     def log(self, message, level="info"):
         self.logs.append(message)
@@ -303,7 +320,7 @@ class SessionTest(SessionCase):
         session.start(self.path("first video.mp4"))
         client = self.clients[0]
         port = self.port_from_logs()
-        self.assertEqual(session.status(), {"state": const.STATE_BUFFERING, "file": "first video.mp4"})
+        self.assertEqual(session.status(), self.cast_status(const.STATE_BUFFERING, "first video.mp4"))
 
         load = client.payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]
         self.assertEqual(load["media"]["contentId"][:len("http://127.0.0.1:%d/" % port)],
@@ -379,7 +396,7 @@ class SessionTest(SessionCase):
         thread.join(3.0)
         self.assertFalse(thread.is_alive())
         self.assertEqual(results, [{"stub_url": None, "duration": None}])
-        self.assertEqual(session.status(), {"state": const.STATE_BUFFERING, "file": "first video.mp4"})
+        self.assertEqual(session.status(), self.cast_status(const.STATE_BUFFERING, "first video.mp4"))
         self.assertEqual(len(client.payloads(namespace=const.NS_MEDIA, kind="LOAD")), 1)
 
     def test_launch_error_reports_the_reason_without_waiting_out_the_timeout(self):
@@ -392,7 +409,7 @@ class SessionTest(SessionCase):
         elapsed = time.monotonic() - started
         self.assertEqual(str(context.exception), "LAUNCH failed: CANCELLED")
         self.assertLess(elapsed, 3.0)
-        self.assertEqual(session.status(), {"state": const.STATE_FAILED, "file": "first video.mp4"})
+        self.assertEqual(session.status(), self.cast_status(const.STATE_FAILED, "first video.mp4"))
         client = self.clients[0]
         self.assertTrue(client.closed)
         self.assert_port_closed(self.port_from_logs())
@@ -466,14 +483,14 @@ class SessionTest(SessionCase):
         self.addCleanup(manager.stop)
         self.assertEqual(manager.cast(self.path("first video.mp4")), ok_result())
         first_client = self.clients[0]
-        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING, "file": "first video.mp4"})
+        self.assertEqual(manager.status(), self.cast_status(const.STATE_BUFFERING, "first video.mp4"))
         self.assertEqual(manager.cast(self.path("second.mp4")), ok_result())
         self.assertTrue(first_client.closed)
         self.assertEqual(len(first_client.payloads(namespace=const.NS_RECEIVER, kind="STOP")), 1)
         self.assertEqual(len(self.clients), 2)
-        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING, "file": "second.mp4"})
+        self.assertEqual(manager.status(), self.cast_status(const.STATE_BUFFERING, "second.mp4"))
         self.assertEqual(manager.stop(), {"ok": True})
-        self.assertEqual(manager.status(), {"state": const.STATE_IDLE, "file": None})
+        self.assertEqual(manager.status(), self.idle_status())
         self.assertTrue(self.clients[1].closed)
 
     def test_manager_forwards_the_ffmpeg_path_to_prepare(self):
@@ -525,7 +542,7 @@ class SessionTest(SessionCase):
         self.assertFalse(results[0]["ok"])
         self.assertIn("aborted", results[0]["error"])
         self.assertEqual(len(self.clients), 1)
-        self.assertEqual(manager.status(), {"state": const.STATE_IDLE, "file": None})
+        self.assertEqual(manager.status(), self.idle_status())
 
     def test_load_error_raises_and_cleans_up(self):
         self.configure = lambda client: client.replies.__setitem__(
@@ -661,7 +678,7 @@ class SessionTest(SessionCase):
         session.start(self.path("first video.mp4"))
         client = self.clients[0]
         port = self.port_from_logs()
-        self.assertEqual(session.status(), {"state": const.STATE_LOADING, "file": "first video.mp4"})
+        self.assertEqual(session.status(), self.cast_status(const.STATE_LOADING, "first video.mp4"))
         self.assertEqual(self.state_log(), [const.STATE_CONNECTING, const.STATE_LAUNCHING,
                                             const.STATE_LOADING])
         self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="STOP"), [])
@@ -746,7 +763,8 @@ class SessionTest(SessionCase):
             with self.subTest(path=path):
                 with self.assertRaises(CastError):
                     session.start(path)
-        self.assertEqual(session.status(), {"state": const.STATE_FAILED, "file": None})
+        self.assertEqual(session.status(), {"state": const.STATE_FAILED, "file": None,
+                                            "path": None, "current_time": 0, "duration": None})
         self.assertEqual(self.clients, [])
         self.assertEqual(self.logs.count("diop: state idle -> failed"), 1)
         self.assertEqual(self.levels_of("diop: invalid path"), ["error"] * 7)
@@ -763,7 +781,8 @@ class SessionTest(SessionCase):
         self.assertEqual(str(context.exception),
                          "cannot cast first video.mp4: %s is not inside the library directory or "
                          "a Kodi video source" % path)
-        self.assertEqual(session.status(), {"state": const.STATE_FAILED, "file": None})
+        self.assertEqual(session.status(), {"state": const.STATE_FAILED, "file": None,
+                                            "path": None, "current_time": 0, "duration": None})
         self.assertEqual(self.levels_of("diop: invalid path"), ["error"])
         self.assertEqual(self.clients, [])
 
@@ -814,7 +833,9 @@ class SessionTest(SessionCase):
         self.assertEqual(self.clients, [])
         roots.append(second)
         self.assertEqual(manager.cast(video), ok_result())
-        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING, "file": "film.mp4"})
+        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING, "file": "film.mp4",
+                                            "path": os.path.realpath(video),
+                                            "current_time": 0, "duration": None})
 
     def test_stop_without_a_cast_is_a_no_op(self):
         session = self.make_session()
@@ -864,7 +885,7 @@ class SessionTest(SessionCase):
         with self.assertRaises(CastError) as context:
             session.start(self.path("film.mkv"))
         self.assertEqual(str(context.exception), message)
-        self.assertEqual(session.status(), {"state": const.STATE_FAILED, "file": "film.mkv"})
+        self.assertEqual(session.status(), self.cast_status(const.STATE_FAILED, "film.mkv"))
         self.assertEqual(self.clients, [])
         self.assertEqual(self.levels_of("diop: cast failed: " + message), ["error"])
         self.assertEqual([line for line in self.logs if line.startswith("diop: serving ")], [])
@@ -892,10 +913,132 @@ class SessionTest(SessionCase):
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], CastError)
         self.assertEqual(str(errors[0]), "cast aborted")
-        self.assertEqual(session.status(), {"state": const.STATE_IDLE, "file": "film.mkv"})
+        self.assertEqual(session.status(), self.cast_status(const.STATE_IDLE, "film.mkv"))
         self.assertEqual(self.clients, [])
         self.assertEqual([line for line in self.logs if line.startswith("diop: serving ")], [])
         self.assertEqual(self.levels_of("diop: cast aborted: cast aborted"), ["info"])
+
+    def test_status_carries_the_path_and_the_reported_position_and_duration(self):
+        session = self.make_session()
+        self.assertEqual(session.status(), self.idle_status())
+        session.start(self.path("first video.mp4"))
+        status = session.status()
+        self.assertEqual(status["path"], self.real_path("first video.mp4"))
+        self.assertEqual(status["current_time"], 0)
+        self.assertIsNone(status["duration"])
+        client = self.clients[0]
+        client.emit({"type": "MEDIA_STATUS",
+                     "status": [{"mediaSessionId": 99, "playerState": "PLAYING",
+                                 "currentTime": 12.5, "media": {"duration": 60.0}}]})
+        status = session.status()
+        self.assertEqual(status["state"], const.STATE_PLAYING)
+        self.assertEqual(status["current_time"], 12.5)
+        self.assertEqual(status["duration"], 60.0)
+        self.assertEqual(status["path"], self.real_path("first video.mp4"))
+        client.emit({"type": "MEDIA_STATUS",
+                     "status": [{"mediaSessionId": 99, "playerState": "PLAYING",
+                                 "currentTime": 2.0}]})
+        status = session.status()
+        self.assertEqual(status["current_time"], 2.0)
+        self.assertEqual(status["duration"], 60.0)
+
+    def test_pause_resume_and_seek_send_the_media_commands(self):
+        session = self.make_session()
+        for call, args in (("pause", ()), ("resume", ()), ("seek", (10.0,))):
+            with self.subTest(before_start=call):
+                with self.assertRaises(CastError):
+                    getattr(session, call)(*args)
+        session.start(self.path("first video.mp4"))
+        client = self.clients[0]
+        session.pause()
+        session.resume()
+        session.seek(42.5)
+        for kind, extra in (("PAUSE", {}), ("PLAY", {}), ("SEEK", {"currentTime": 42.5})):
+            with self.subTest(kind=kind):
+                payload = client.payloads(namespace=const.NS_MEDIA, kind=kind)[0]
+                self.assertEqual(payload["mediaSessionId"], 99)
+                for key, value in extra.items():
+                    self.assertEqual(payload[key], value)
+                self.assertIn(((const.NS_MEDIA, kind), const.MEDIA_COMMAND_TIMEOUT),
+                              client.request_timeouts)
+                self.assertEqual([item[0] for item in client.requests
+                                  if item[2].get("type") == kind], ["transport-1"])
+
+    def test_a_cast_without_a_stub_serves_no_stub_and_keeps_the_duration(self):
+        session = self.make_session(prepare=self.duration_prepare(60.0))
+        result = session.start(self.path("first video.mp4"), stub=False)
+        self.assertEqual(result, {"stub_url": None, "duration": 60.0})
+        self.assertIsNone(session._stub_server)
+        self.assertIsNone(session._stub_url)
+        self.assertEqual([line for line in self.logs if "stub" in line], [])
+        content_id = self.clients[0].payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]
+        self.assertEqual(self.get(content_id["media"]["contentId"])[0], 200)
+
+    def test_a_cast_without_a_stub_and_without_a_duration_says_nothing_about_a_stub(self):
+        session = self.make_session()
+        result = session.start(self.path("first video.mp4"), stub=False)
+        self.assertEqual(result, {"stub_url": None, "duration": None})
+        self.assertEqual([line for line in self.logs if "stub" in line], [])
+
+    def test_a_prepared_cast_does_not_call_the_prepare_seam(self):
+        seen = []
+
+        def prepare(path, ffmpeg=None, log=None):
+            seen.append(path)
+            raise AssertionError("the prepare seam must not run for a prepared cast")
+
+        self.write_file("film.mkv", b"mkv bytes")
+        session = CastSession(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1", log=self.log,
+                              client_factory=self.factory, prepare=prepare,
+                              kodi_player=self.kodi_player)
+        self.addCleanup(session.stop)
+        path = self.path("film.mkv")
+        prepared = format.Prepared(path, "video/x-matroska", 42.0)
+        result = session.start(path, prepared=prepared)
+        self.assertEqual(seen, [])
+        self.assertEqual(result["duration"], 42.0)
+        load = self.clients[0].payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]
+        self.assertEqual(load["media"]["contentType"], "video/x-matroska")
+        stub_lines = [line for line in self.logs if line.startswith("diop: serving the stub")]
+        self.assertEqual(len(stub_lines), 1)
+        self.assertTrue(stub_lines[0].endswith("(42.0s)"), stub_lines[0])
+
+
+class SessionManagerTransportTest(SessionCase):
+    """SessionManager's pause/resume/seek wrappers: the active session's transport surface."""
+
+    def test_the_transport_wrappers_need_a_loaded_cast(self):
+        manager = self.make_manager()
+        for call, args in (("pause", ()), ("resume", ()), ("seek", (10.0,))):
+            with self.subTest(call=call):
+                reply = getattr(manager, call)(*args)
+                self.assertFalse(reply["ok"])
+                self.assertIsInstance(reply["error"], str)
+                self.assertTrue(reply["error"])
+
+    def test_the_transport_wrappers_forward_to_the_active_session(self):
+        manager = self.make_manager()
+        self.assertEqual(manager.cast(self.path("first video.mp4")), ok_result())
+        client = self.clients[0]
+        self.assertEqual(manager.pause(), {"ok": True})
+        self.assertEqual(manager.resume(), {"ok": True})
+        self.assertEqual(manager.seek(12.5), {"ok": True})
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="PAUSE")[0]
+                         ["mediaSessionId"], 99)
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="PLAY")[0]
+                         ["mediaSessionId"], 99)
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="SEEK")[0]
+                         ["currentTime"], 12.5)
+
+    def test_a_cast_error_from_the_session_becomes_a_failed_reply(self):
+        self.configure = lambda client: client.replies.__setitem__(
+            (const.NS_MEDIA, "PAUSE"), CastError("PAUSE failed: there is no media session"))
+        manager = self.make_manager()
+        self.assertEqual(manager.cast(self.path("first video.mp4")), ok_result())
+        self.assertEqual(manager.pause(),
+                         {"ok": False, "error": "PAUSE failed: there is no media session"})
+        self.assertEqual(self.levels_of("diop: pause failed: PAUSE failed: there is no media "
+                                        "session"), ["error"])
 
 
 class SessionManagerCastTest(SessionCase):
@@ -937,8 +1080,8 @@ class SessionManagerCastTest(SessionCase):
                          ["contentId"].count("first%20video.mp4"), 1)
         self.assertEqual(self.levels_of("diop: duplicate cast of first video.mp4 coalesced"),
                          ["info"])
-        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING,
-                                           "file": "first video.mp4"})
+        self.assertEqual(manager.status(), self.cast_status(const.STATE_BUFFERING,
+                                                           "first video.mp4"))
 
     def test_a_duplicate_of_the_active_cast_returns_immediately_without_a_stub_url(self):
         manager = self.make_manager(prepare=self.duration_prepare(60.0))
@@ -953,8 +1096,8 @@ class SessionManagerCastTest(SessionCase):
         self.assertEqual(len(self.clients), 1)
         self.assertFalse(client.closed)
         self.assertEqual(client.payloads(namespace=const.NS_RECEIVER, kind="STOP"), [])
-        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING,
-                                           "file": "first video.mp4"})
+        self.assertEqual(manager.status(), self.cast_status(const.STATE_BUFFERING,
+                                                           "first video.mp4"))
         self.assertEqual(self.levels_of("diop: duplicate cast of first video.mp4 coalesced"),
                          ["info"])
 
@@ -975,8 +1118,8 @@ class SessionManagerCastTest(SessionCase):
         self.assertEqual([line for line in self.logs if "coalesced" in line], [])
         self.assertEqual(self.levels_of("diop: replacing the active cast with first video.mp4"),
                          ["info"])
-        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING,
-                                           "file": "first video.mp4"})
+        self.assertEqual(manager.status(), self.cast_status(const.STATE_BUFFERING,
+                                                           "first video.mp4"))
 
     def test_a_duplicate_of_a_cast_that_fails_gets_the_same_failure(self):
         entered = threading.Event()
@@ -1001,7 +1144,7 @@ class SessionManagerCastTest(SessionCase):
         self.assertEqual(self.clients, [])
         self.assertEqual(self.levels_of("diop: cast of first video.mp4 failed: " + message),
                          ["error"])
-        self.assertEqual(manager.status(), {"state": const.STATE_IDLE, "file": None})
+        self.assertEqual(manager.status(), self.idle_status())
 
     def test_a_cast_of_another_file_while_preparing_aborts_the_first_and_starts_the_second(self):
         self.write_file("second.mp4")
@@ -1021,7 +1164,7 @@ class SessionManagerCastTest(SessionCase):
         self.assertFalse(firsts[0]["ok"])
         self.assertIn("aborted", firsts[0]["error"])
         self.assertEqual(len(self.clients), 1)
-        self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING, "file": "second.mp4"})
+        self.assertEqual(manager.status(), self.cast_status(const.STATE_BUFFERING, "second.mp4"))
         self.assertEqual(self.levels_of("diop: replacing the active cast with second.mp4"),
                          ["info"])
         aborted = "diop: cast of first video.mp4 aborted: %s" % firsts[0]["error"]
@@ -1376,7 +1519,7 @@ class StubPlayerTest(SessionCase):
         session = self.make_session()
         session.kodi_event("paused", "http://127.0.0.1:1/abc/stub.wav")
         session.kodi_event("stopped", "http://127.0.0.1:1/abc/stub.wav")
-        self.assertEqual(session.status(), {"state": const.STATE_IDLE, "file": None})
+        self.assertEqual(session.status(), self.idle_status())
         self.assertEqual(self.clients, [])
         self.assertEqual(self.kodi_player.calls, [])
 
