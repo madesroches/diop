@@ -1,4 +1,4 @@
-"""A Range-capable HTTP server that serves exactly one file for exactly one cast."""
+"""A Range-capable HTTP server that serves exactly one source for exactly one cast."""
 
 import binascii
 import os
@@ -63,13 +63,35 @@ def parse_range(header, size):
     return (start, end)
 
 
+class FileSource:
+    """One file on disk: a fixed size and Range reads that seek and stream it in chunks."""
+
+    def __init__(self, path, content_type=None):
+        self.path = path
+        self.size = os.path.getsize(path)
+        self.name = os.path.basename(path)
+        self.content_type = content_type or const.content_type_for(self.name)
+
+    def iter_range(self, start, length):
+        """Yield the bytes of the file from start for length bytes, at most CHUNK_SIZE at a time."""
+        with open(self.path, "rb") as handle:
+            handle.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = handle.read(min(CHUNK_SIZE, remaining))
+                if not chunk:
+                    break
+                yield chunk
+                remaining -= len(chunk)
+
+
 class MediaHandler(BaseHTTPRequestHandler):
-    """Serves the single file described by the class attributes of a per-cast subclass."""
+    """Serves the single source described by the class attributes of a per-cast subclass."""
 
     protocol_version = "HTTP/1.1"
     server_version = "diop/0.1"
 
-    file_path = None
+    source = None
     size = 0
     content_type = const.DEFAULT_CONTENT_TYPE
     url_path = "/"
@@ -132,23 +154,16 @@ class MediaHandler(BaseHTTPRequestHandler):
 
     def _stream(self, start, length):
         try:
-            with open(self.file_path, "rb") as handle:
-                handle.seek(start)
-                remaining = length
-                while remaining > 0:
-                    chunk = handle.read(min(CHUNK_SIZE, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+            for chunk in self.source.iter_range(start, length):
+                self.wfile.write(chunk)
         except (BrokenPipeError, ConnectionResetError) as error:
             self.log("diop: media client disconnected: %s" % error, "debug")
 
 
-def _handler_class(file_path, size, content_type, url_path, log):
+def _handler_class(source, content_type, url_path, log):
     return type("BoundMediaHandler", (MediaHandler,), {
-        "file_path": file_path,
-        "size": size,
+        "source": source,
+        "size": source.size,
         "content_type": content_type,
         "url_path": url_path,
         "log": staticmethod(log or _silent),
@@ -158,15 +173,16 @@ def _handler_class(file_path, size, content_type, url_path, log):
 class MediaServer:
     """Owns one ThreadingHTTPServer bound to (bind_host, 0) and its range handler."""
 
-    def __init__(self, file_path, bind_host, content_type=None, log=None):
-        self.file_path = file_path
-        self.size = os.path.getsize(file_path)
-        self.content_type = content_type or const.content_type_for(file_path)
+    def __init__(self, source, bind_host, content_type=None, log=None):
+        if isinstance(source, (str, os.PathLike)):
+            source = FileSource(source, content_type)
+        self.source = source
+        self.size = source.size
+        self.content_type = content_type or source.content_type
         self._log = log or _silent
         token = binascii.hexlify(os.urandom(16)).decode("ascii")
-        name = os.path.basename(file_path)
-        self.url_path = "/%s/%s" % (token, urllib.parse.quote(name))
-        handler = _handler_class(self.file_path, self.size, self.content_type, self.url_path, self._log)
+        self.url_path = "/%s/%s" % (token, urllib.parse.quote(source.name))
+        handler = _handler_class(source, self.content_type, self.url_path, self._log)
         self._httpd = ThreadingHTTPServer((bind_host, 0), handler)
         self._httpd.daemon_threads = True
         self.port = self._httpd.server_address[1]

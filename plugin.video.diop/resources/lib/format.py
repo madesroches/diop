@@ -2,6 +2,7 @@
 
 import collections
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -13,9 +14,10 @@ import const
 PLAY, REMUX, REFUSE = "play", "remux", "refuse"
 
 # Plan.video / Plan.audio: (absolute stream index, codec_name) or None.
+# Plan.duration: the file's duration in seconds when ffprobe reported one, else None.
 # Prepared.temp_dir: the directory to delete on teardown, or None for a library file.
-Plan = collections.namedtuple("Plan", "action path content_type reason video audio")
-Prepared = collections.namedtuple("Prepared", "path content_type temp_dir")
+Plan = collections.namedtuple("Plan", "action path content_type reason video audio duration")
+Prepared = collections.namedtuple("Prepared", "path content_type temp_dir duration")
 
 # What the receiver's player decodes.
 SUPPORTED_VIDEO = frozenset(("h264", "hevc", "vp9", "vp8", "av1"))
@@ -131,7 +133,38 @@ def probe_streams(path, ffmpeg=const.DEFAULT_FFMPEG, run=subprocess.run, timeout
 
 
 def _refuse(path, name, reason):
-    return Plan(REFUSE, path, None, "cannot cast %s: %s" % (name, reason), None, None)
+    return Plan(REFUSE, path, None, "cannot cast %s: %s" % (name, reason), None, None, None)
+
+
+def _positive_seconds(value):
+    """Return value as a positive finite number of seconds, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
+
+
+def _duration(info):
+    """Return the probed duration in seconds: format.duration, else the first stream's."""
+    if not isinstance(info, dict):
+        return None
+    container = info.get("format")
+    if isinstance(container, dict):
+        seconds = _positive_seconds(container.get("duration"))
+        if seconds is not None:
+            return seconds
+    for stream in info.get("streams") or []:
+        if not isinstance(stream, dict):
+            continue
+        seconds = _positive_seconds(stream.get("duration"))
+        if seconds is not None:
+            return seconds
+    return None
 
 
 def _streams(info, codec_type):
@@ -187,13 +220,14 @@ def classify(path, probe=None, ffmpeg=const.DEFAULT_FFMPEG):
         if not remuxable:
             # Without ffprobe a supported extension is still cast as-is: the receiver is then
             # the only judge of its codecs.
-            return Plan(PLAY, path, const.content_type_for(name), None, None, None)
+            return Plan(PLAY, path, const.content_type_for(name), None, None, None, None)
         if getattr(error, "missing", False):
             return _refuse(path, name, "remuxing MKV needs ffprobe; install ffmpeg or set its "
                                        "path in Diop settings")
         return _refuse(path, name, "could not inspect the file with ffprobe (%s)" % error)
     if not isinstance(info, dict):
         info = {}
+    duration = _duration(info)
 
     video = _primary_video(info)
     if video is None:
@@ -208,7 +242,7 @@ def classify(path, probe=None, ffmpeg=const.DEFAULT_FFMPEG):
         audio = _first_with_codec(audio_streams, SUPPORTED_AUDIO)
         if audio_streams and audio is None:
             return _refuse(path, name, _audio_refusal(audio_streams))
-        return Plan(PLAY, path, const.content_type_for(name), None, video, audio)
+        return Plan(PLAY, path, const.content_type_for(name), None, video, audio, duration)
 
     if audio_streams and _first_with_codec(audio_streams, SUPPORTED_AUDIO) is None:
         return _refuse(path, name, _audio_refusal(audio_streams))
@@ -222,7 +256,7 @@ def classify(path, probe=None, ffmpeg=const.DEFAULT_FFMPEG):
         return _refuse(path, name, "MKV with VP8 video or Vorbis-only audio cannot be "
                                    "stream-copied into MP4 (H.264, HEVC, VP9, AV1, AAC, AC-3, "
                                    "E-AC-3, MP3, Opus and FLAC can)")
-    return Plan(REMUX, path, "video/mp4", None, video, audio)
+    return Plan(REMUX, path, "video/mp4", None, video, audio, duration)
 
 
 def _audio_refusal(audio_streams):
@@ -320,7 +354,7 @@ def prepare(path, ffmpeg=const.DEFAULT_FFMPEG, log=None, should_abort=None, prob
     name = os.path.basename(path)
     plan = classify(path, probe=probe, ffmpeg=ffmpeg)
     if plan.action == PLAY:
-        return Prepared(path, plan.content_type, None)
+        return Prepared(path, plan.content_type, None, plan.duration)
     if plan.action == REFUSE:
         raise FormatError(plan.reason)
     temp_dir = tempfile.mkdtemp(prefix="diop-remux-")
@@ -334,4 +368,4 @@ def prepare(path, ffmpeg=const.DEFAULT_FFMPEG, log=None, should_abort=None, prob
     except Exception:
         _remove_tree(temp_dir, log_fn)
         raise
-    return Prepared(destination, "video/mp4", temp_dir)
+    return Prepared(destination, "video/mp4", temp_dir, plan.duration)

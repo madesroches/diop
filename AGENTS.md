@@ -40,15 +40,19 @@ code generation.
   `context.py` (the "Play on the living-room TV" context-menu script), `service.py` (startup
   service that owns the media server and the Cast session), `resources/settings.xml`,
   `resources/lib/`.
-  - `resources/lib/const.py` — constants, Cast identifiers, timeouts, state names, plus shared
-    payload helpers (`content_type_for`, `effective_player_state`).
+  - `resources/lib/const.py` — constants, Cast identifiers, timeouts, state names, the stub's
+    `STUB_*` names, plus shared payload helpers (`content_type_for`, `effective_player_state`).
   - `resources/lib/proto.py` — the `CastMessage` protobuf envelope, hand-rolled (stdlib only).
   - `resources/lib/cast.py` — `CastClient`: TLS socket, length-prefixed framing, `send`/`request`
     with request-id slots, reader and heartbeat threads, `on_status`/`on_disconnect` callbacks.
-  - `resources/lib/media_server.py` — one-file Range HTTP server, plus `detect_lan_ip` /
-    `resolve_lan_ip`.
-  - `resources/lib/session.py` — `CastSession` (the cast state machine) and `SessionManager`
-    (one active session).
+  - `resources/lib/media_server.py` — one-resource Range HTTP server (`FileSource` for a library
+    file, `stub.SilenceStub` for the silent WAV), plus `detect_lan_ip` / `resolve_lan_ip`.
+  - `resources/lib/stub.py` — the synthetic silent WAV Kodi plays while a cast runs: `wav_header`,
+    `data_size_for`, `SilenceStub` (`size`, `content_type`, `name`, `iter_range`), `StubError`,
+    and the ~149 h `MAX_DATA_SIZE` clamp.
+  - `resources/lib/session.py` — `CastSession` (the cast state machine, its stub server and the
+    Kodi mirror through its `kodi_player` seam) and `SessionManager` (one active session,
+    `kodi_event` forwarding).
   - `resources/lib/format.py` — classification of a file for the receiver, the `ffprobe` /
     `ffmpeg` invocations (probe, remux to a `faststart` MP4, `FormatError`), and the supported
     container/codec sets behind `const.LIBRARY_EXTENSIONS` and `const.MIME_TYPES`.
@@ -58,21 +62,22 @@ code generation.
     (`resolve_file`) and the cast-path gate (`resolve_path`).
   - `resources/lib/kodi.py` — the only module that imports `xbmc*`; also the JSON-RPC helpers
     behind the paths and the flip: `_jsonrpc`, `video_sources`, `cast_roots`, `listitem_target`,
-    `playing_target`, `stop_player`, `run_plugin`.
-  - Dependencies: `default.py` uses `kodi.py`, `control.py`, `library.py`; `context.py` uses
-    `kodi.py`, `control.py`; `service.py` uses `kodi.py`, `control.py`, `session.py`; `session.py`
-    uses `cast.py`, `media_server.py`, `library.py`, `format.py`, `const.py`; `format.py` uses
-    `const.py` only; `cast.py` uses `proto.py`, `const.py`; `media_server.py`, `control.py` and
-    `library.py` use `const.py` only. Everything except `kodi.py` and the three entry points is
-    `xbmc`-free.
+    `playing_target`, `stop_player`, `play_item`, `run_plugin`, and `KodiPlayerBridge` (Kodi's
+    `xbmc.Player` callbacks and `Player.PlayPause`/`Player.Stop` for the stub).
+  - Dependencies: `default.py` uses `kodi.py`, `control.py`, `library.py`, `const.py`; `context.py`
+    uses `kodi.py`, `control.py`; `service.py` uses `kodi.py`, `control.py`, `session.py`;
+    `session.py` uses `cast.py`, `media_server.py`, `library.py`, `format.py`, `stub.py`,
+    `const.py`; `format.py` uses `const.py` only; `stub.py` uses `const.py` only; `cast.py` uses
+    `proto.py`, `const.py`; `media_server.py`, `control.py` and `library.py` use `const.py` only.
+    Everything except `kodi.py` and the three entry points is `xbmc`-free.
 - `repository.diop/` — the Kodi repository add-on that points Kodi at the GitHub Pages site; built
   like any add-on, but kept out of `addons.xml` (its zip is linked from `index.html`).
 - `tools/` — standalone stdlib scripts, **not** shipped in the add-on zip: `build_repo.py`,
   `check_release.py`, `cast_probe.py`.
 - `tests/` — stdlib `unittest` modules covering the `resources/lib` and `tools` code, named
   after the module under test or, where that reads better, after the behaviour or feature
-  (e.g. `test_range_server.py` covers `media_server.py`, `test_repo_build.py` covers
-  `build_repo.py`).
+  (e.g. `test_range_server.py` covers `media_server.py`, `test_stub.py` covers `stub.py`,
+  `test_repo_build.py` covers `build_repo.py`).
 - `docs/` — `design.md` (design, prior art, open questions), `cast-notes.md` (measured receiver
   facts, experiment placeholders), `archive/` (superseded iroh design; do not build against it).
 - `tasks/`, `tasks/completed/` — design plans `<slug>_plan.md`; completed ones are moved to
@@ -89,29 +94,35 @@ code generation.
   Do not import `xbmc*` elsewhere.
 - **Log lines** carry the `diop: ` prefix; levels are `debug`, `info`, `warning`, `error`.
   Anything meant to be visible in `kodi.log` without Kodi debug logging is logged at `info`
-  (unhandled receiver messages, `diop: ignoring media IDLE: ...`, launch/receiver lines); HTTP
-  request lines and per-frame detail are `debug`. State changes log `diop: state A -> B`; each cast
-  logs exactly one `diop: timing load->playing=... currentTime>0=...` line.
+  (unhandled receiver messages, `diop: ignoring media IDLE: ...`, launch/receiver lines,
+  `diop: serving the stub for ...`, `diop: no stub player for ...`, `diop: stub <kind>, stopping
+  the cast`); HTTP request lines and per-frame detail are `debug`. State changes log `diop: state A
+  -> B`; each cast logs exactly one `diop: timing load->playing=... currentTime>0=...` line.
 - **Errors:** one exception class per module, named `<Module>Error` — `CastError`, `ProtoError`,
-  `ControlError`, `FormatError`, `BuildError`, `ReleaseError` — raised with a message naming the
-  failing thing.
+  `ControlError`, `FormatError`, `StubError`, `BuildError`, `ReleaseError` — raised with a message
+  naming the failing thing.
   Threads and HTTP handlers catch and log rather than die (`_dispatch`, `_stream`, the control
   handlers); teardown and cleanup are best-effort (`except Exception` + `debug` log).
 - **Cast requests always go through `CastClient.request()`**, which adds a fresh positive
   `requestId`; the Streamer silently ignores requests without one. `EXPECTED_REPLIES` pins the
-  reply type per request where the protocol requires it.
+  reply type per request where the protocol requires it (`LOAD`, `STOP`, `PLAY`, `PAUSE` →
+  `MEDIA_STATUS`; receiver `STOP` → `RECEIVER_STATUS`).
 - **`CastSession` state machine:** state names live in `const.STATE_*`; teardown runs at most once
   (`_begin_teardown`/`_teardown_started`), and a teardown triggered from a `CastClient` callback
   runs in its own `diop-teardown` thread so the client's reader thread never blocks on a request.
+  The Kodi mirror is the same shape: `kodi_player.pause`/`resume` run in a `diop-kodi-ctl` thread
+  and the mirrored media `PLAY`/`PAUSE` in a `diop-cast-ctl` thread, both under `_mirror_lock`;
+  teardown calls `kodi_player.stop(stub_url)` before closing the servers and clears `_stub_url`
+  so late Kodi events are ignored.
 - **HTTP servers** (`MediaServer`, `ControlServer`): `ThreadingHTTPServer` bound on port 0 with
   `daemon_threads`, a per-instance handler subclass built with
   `type("Bound...Handler", (Base,), {...})`, `staticmethod(log)`, threads named `diop-media` /
   `diop-control`; `start()` is idempotent and `stop()` joins its thread.
 - **Tests:** `unittest` only — no pytest, no mocking library. Hand-written fakes stand in for the
-  network and Kodi (`FakeCastClient` in `test_session.py`, `FakeSocket`/`FakeCastClient` in
-  `test_cast.py`, the shared fake `xbmc*` modules installed in `sys.modules` by
-  `fake_xbmc.install()`, used by `test_default.py`, `test_kodi.py` and `test_context.py`). Each test
-  module puts `plugin.video.diop/resources/lib` (and `tools/` for the
+  network and Kodi (`FakeCastClient` and `FakeKodiPlayer` in `test_session.py`,
+  `FakeSocket`/`FakeCastClient` in `test_cast.py`, the shared fake `xbmc*` modules installed in
+  `sys.modules` by `fake_xbmc.install()`, used by `test_default.py`, `test_kodi.py` and
+  `test_context.py`). Each test module puts `plugin.video.diop/resources/lib` (and `tools/` for the
   tools tests) on `sys.path` before importing. Threaded expectations poll with a
   `wait_for(predicate, timeout)` helper, not `sleep`; temp dirs come from `tempfile.mkdtemp` with
   `addCleanup`. Test names are full sentences describing behaviour
@@ -140,9 +151,11 @@ code generation.
   root (`library_dir` or a local Kodi video source from `kodi.video_sources()`, symlinks
   included). **`library.resolve_file()` is the only way to turn a file name into a path** for the
   listing; never assemble the media path by hand.
-- **The media server serves exactly one file, per cast, at a random 32-hex-token URL path.** Only
-  `GET` and `HEAD` (405 otherwise), exact path match (404 otherwise), Range supported (416 when
-  unsatisfiable), one server per cast, closed on teardown.
+- **Every HTTP server serves exactly one resource, per cast, at a random 32-hex-token URL path.**
+  Only `GET` and `HEAD` (405 otherwise), exact path match (404 otherwise), Range supported (416
+  when unsatisfiable), `start()` idempotent, closed on teardown. The media server binds the LAN
+  address and serves the real file; the stub server binds `127.0.0.1` only and serves the silent
+  WAV (`stub.SilenceStub`), because only Kodi on this machine fetches it.
 - **The control server binds `127.0.0.1` only.** The plugin reaches it via
   `control.cast_path`/`stop_cast` using the port published in
   `addon_data/plugin.video.diop/control.json`. Never expose it on the LAN.

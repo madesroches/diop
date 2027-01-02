@@ -27,6 +27,8 @@ RECEIVER_STATUS_TIMEOUT = 10.0
 MEDIA_STATUS_TIMEOUT = 15.0
 STOP_TIMEOUT = 5.0
 RECEIVER_STOP_TIMEOUT = 3.0
+# One media transport request (PLAY/PAUSE) mirrored onto the receiver.
+MEDIA_COMMAND_TIMEOUT = 5.0
 # /cast blocks while the file is remuxed and the LOAD is acknowledged.
 CAST_REQUEST_TIMEOUT = 600.0
 STOP_REQUEST_TIMEOUT = 10.0
@@ -46,6 +48,12 @@ MIME_TYPES = {
     ".mov": "video/quicktime",
 }
 DEFAULT_CONTENT_TYPE = "application/octet-stream"
+
+# The silent stub stream Kodi plays while a cast runs: 8-bit unsigned mono PCM WAV at 8000 Hz,
+# so one second of duration is 8000 bytes of 0x80 fill after the 44-byte header.
+STUB_SAMPLE_RATE = 8000
+STUB_CONTENT_TYPE = "audio/wav"
+STUB_NAME = "stub.wav"
 # Every extension the add-on lists and classifies: what it can cast as-is, plus .mkv (remuxed).
 LIBRARY_EXTENSIONS = frozenset(MIME_TYPES) | {".mkv"}
 

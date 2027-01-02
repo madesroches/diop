@@ -15,10 +15,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 
 import const
 import format
+import stub
 from cast import CastError
 from session import CastSession, SessionManager
 
 CONTENT_ID_PORT = re.compile(r"http://127\.0\.0\.1:(\d+)/")
+STUB_URL = re.compile(r"^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/stub\.wav$")
+# A sentinel so make_session(kodi_player=None) can ask for a session without a bridge.
+DEFAULT_KODI_PLAYER = object()
+
+
+def ok_result(stub_url=None, duration=None):
+    """The SessionManager.cast reply for a successful cast."""
+    return {"ok": True, "stub_url": stub_url, "duration": duration}
 
 
 def wait_for(predicate, timeout=3.0):
@@ -28,6 +37,35 @@ def wait_for(predicate, timeout=3.0):
             return True
         time.sleep(0.01)
     return predicate()
+
+
+class FakeKodiPlayer:
+    """Stands in for kodi.KodiPlayerBridge: records pause/resume/stop(url) in order."""
+
+    def __init__(self):
+        self.calls = []
+        self.observe = None
+        self.observed = []
+
+    def pause(self, url):
+        self._record("pause", url)
+
+    def resume(self, url):
+        self._record("resume", url)
+
+    def stop(self, url):
+        self._record("stop", url)
+
+    def _record(self, kind, url):
+        self.calls.append((kind, url))
+        if self.observe is not None:
+            self.observed.append((kind, self.observe(url)))
+
+    def kinds(self):
+        return [kind for kind, _ in self.calls]
+
+    def urls(self):
+        return [url for _, url in self.calls]
 
 
 class FakeCastClient:
@@ -91,6 +129,12 @@ class FakeCastClient:
             return self.default_load_reply
         if key == (const.NS_MEDIA, "STOP"):
             return self.default_media_stop_reply
+        if key == (const.NS_MEDIA, "PLAY"):
+            return {"type": "MEDIA_STATUS",
+                    "status": [{"mediaSessionId": 99, "playerState": "PLAYING"}]}
+        if key == (const.NS_MEDIA, "PAUSE"):
+            return {"type": "MEDIA_STATUS",
+                    "status": [{"mediaSessionId": 99, "playerState": "PAUSED"}]}
         if key == (const.NS_RECEIVER, "STOP"):
             return self.default_receiver_stop_reply
         if key == (const.NS_RECEIVER, "LAUNCH"):
@@ -125,7 +169,9 @@ class FakeCastClient:
         return items
 
 
-class SessionTest(unittest.TestCase):
+class SessionCase(unittest.TestCase):
+    """The fixtures and helpers shared by the session test cases."""
+
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="diop-session-")
         self.addCleanup(shutil.rmtree, self.tmpdir, True)
@@ -134,6 +180,7 @@ class SessionTest(unittest.TestCase):
         self.log_levels = []
         self.clients = []
         self.configure = None
+        self.kodi_player = FakeKodiPlayer()
 
     def write_file(self, name, content=b"0" * 4096):
         path = os.path.join(self.tmpdir, name)
@@ -161,9 +208,16 @@ class SessionTest(unittest.TestCase):
 
     def play_prepare(self, path, ffmpeg=None, log=None, should_abort=None):
         """A passthrough prepare: serve the library file as-is, like the extension fallback."""
-        return format.Prepared(path, const.content_type_for(os.path.basename(path)), None)
+        return format.Prepared(path, const.content_type_for(os.path.basename(path)), None, None)
 
-    def remux_prepare(self, content=b"remuxed bytes", temp_dirs=None):
+    def duration_prepare(self, duration):
+        """A passthrough prepare that reports a probed duration, like a successful ffprobe."""
+        def prepare(path, ffmpeg=None, log=None, should_abort=None):
+            return format.Prepared(path, const.content_type_for(os.path.basename(path)), None,
+                                   duration)
+        return prepare
+
+    def remux_prepare(self, content=b"remuxed bytes", temp_dirs=None, duration=None):
         """A prepare that writes a remuxed file into its own temp dir, like a real remux."""
         def prepare(path, ffmpeg=None, log=None, should_abort=None):
             temp_dir = tempfile.mkdtemp(prefix="diop-remux-")
@@ -173,13 +227,15 @@ class SessionTest(unittest.TestCase):
                                        os.path.splitext(os.path.basename(path))[0] + ".mp4")
             with open(destination, "wb") as handle:
                 handle.write(content)
-            return format.Prepared(destination, "video/mp4", temp_dir)
+            return format.Prepared(destination, "video/mp4", temp_dir, duration)
         return prepare
 
-    def make_session(self, prepare=None):
+    def make_session(self, prepare=None, kodi_player=DEFAULT_KODI_PLAYER):
+        if kodi_player is DEFAULT_KODI_PLAYER:
+            kodi_player = self.kodi_player
         session = CastSession(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1",
                               log=self.log, client_factory=self.factory,
-                              prepare=prepare or self.play_prepare)
+                              prepare=prepare or self.play_prepare, kodi_player=kodi_player)
         self.addCleanup(session.stop)
         return session
 
@@ -205,6 +261,34 @@ class SessionTest(unittest.TestCase):
         self.assertIsNotNone(match)
         return int(match.group(1))
 
+    def stub_port(self, stub_url):
+        match = STUB_URL.match(stub_url)
+        self.assertIsNotNone(match, stub_url)
+        return int(match.group(1))
+
+    def get(self, url, method="GET", headers=None):
+        """Make one HTTP request to a loopback URL; return (status, headers, body)."""
+        match = re.match(r"^http://127\.0\.0\.1:(\d+)(/.*)$", url)
+        self.assertIsNotNone(match, url)
+        conn = http.client.HTTPConnection("127.0.0.1", int(match.group(1)), timeout=5)
+        try:
+            conn.request(method, match.group(2), headers=headers or {})
+            response = conn.getresponse()
+            body = response.read()
+            return response.status, dict(response.getheaders()), body
+        finally:
+            conn.close()
+
+    def reachable(self, url):
+        """True when the URL still answers HTTP on its port."""
+        try:
+            status, _, _ = self.get(url, method="HEAD")
+        except Exception:
+            return False
+        return status == 200
+
+
+class SessionTest(SessionCase):
     def test_start_to_idle_closes_server_and_sends_receiver_stop(self):
         session = self.make_session()
         session.start(self.path("first video.mp4"))
@@ -285,7 +369,7 @@ class SessionTest(unittest.TestCase):
         client.emit({"type": "RECEIVER_STATUS", "status": {"applications": [client.app]}})
         thread.join(3.0)
         self.assertFalse(thread.is_alive())
-        self.assertEqual(results, [None])
+        self.assertEqual(results, [{"stub_url": None, "duration": None}])
         self.assertEqual(session.status(), {"state": const.STATE_BUFFERING, "file": "first video.mp4"})
         self.assertEqual(len(client.payloads(namespace=const.NS_MEDIA, kind="LOAD")), 1)
 
@@ -371,10 +455,10 @@ class SessionTest(unittest.TestCase):
                                  log=self.log, client_factory=self.factory,
                                  prepare=self.play_prepare)
         self.addCleanup(manager.stop)
-        self.assertEqual(manager.cast(self.path("first video.mp4")), {"ok": True})
+        self.assertEqual(manager.cast(self.path("first video.mp4")), ok_result())
         first_client = self.clients[0]
         self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING, "file": "first video.mp4"})
-        self.assertEqual(manager.cast(self.path("second.mp4")), {"ok": True})
+        self.assertEqual(manager.cast(self.path("second.mp4")), ok_result())
         self.assertTrue(first_client.closed)
         self.assertEqual(len(first_client.payloads(namespace=const.NS_RECEIVER, kind="STOP")), 1)
         self.assertEqual(len(self.clients), 2)
@@ -388,13 +472,13 @@ class SessionTest(unittest.TestCase):
 
         def prepare(path, ffmpeg=None, log=None, should_abort=None):
             seen.append(ffmpeg)
-            return format.Prepared(path, const.content_type_for(os.path.basename(path)), None)
+            return format.Prepared(path, const.content_type_for(os.path.basename(path)), None, None)
 
         manager = SessionManager(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1",
                                  log=self.log, client_factory=self.factory,
                                  ffmpeg="/custom/ffmpeg", prepare=prepare)
         self.addCleanup(manager.stop)
-        self.assertEqual(manager.cast(self.path("first video.mp4")), {"ok": True})
+        self.assertEqual(manager.cast(self.path("first video.mp4")), ok_result())
         self.assertEqual(seen, ["/custom/ffmpeg"])
 
     def test_stop_while_the_previous_session_is_stopping_aborts_the_new_cast(self):
@@ -403,7 +487,7 @@ class SessionTest(unittest.TestCase):
                                  log=self.log, client_factory=self.factory,
                                  prepare=self.play_prepare)
         self.addCleanup(manager.stop)
-        self.assertEqual(manager.cast(self.path("first video.mp4")), {"ok": True})
+        self.assertEqual(manager.cast(self.path("first video.mp4")), ok_result())
         first_client = self.clients[0]
         entered = threading.Event()
         gate = threading.Event()
@@ -720,7 +804,7 @@ class SessionTest(unittest.TestCase):
         self.assertFalse(manager.cast(video)["ok"])
         self.assertEqual(self.clients, [])
         roots.append(second)
-        self.assertEqual(manager.cast(video), {"ok": True})
+        self.assertEqual(manager.cast(video), ok_result())
         self.assertEqual(manager.status(), {"state": const.STATE_BUFFERING, "file": "film.mp4"})
 
     def test_stop_without_a_cast_is_a_no_op(self):
@@ -828,6 +912,365 @@ class SessionTest(unittest.TestCase):
         self.assertEqual([line for line in self.logs if line.startswith("diop: serving ")], [])
         self.assertTrue(any(line.startswith("diop: cast aborted: cannot cast film.mkv")
                             for line in self.logs))
+
+
+class StubPlayerTest(SessionCase):
+    """The silent stub server, the start result and the Kodi <-> cast mirror."""
+
+    def start_with_duration(self, duration=0.5):
+        session = self.make_session(prepare=self.duration_prepare(duration))
+        result = session.start(self.path("first video.mp4"))
+        return session, result
+
+    def emit_state(self, client, player_state, **extra):
+        status = {"mediaSessionId": 99, "playerState": player_state}
+        status.update(extra)
+        client.emit({"type": "MEDIA_STATUS", "status": [status]})
+
+    def test_start_returns_the_stub_url_and_the_duration(self):
+        session, result = self.start_with_duration(60.0)
+        stub_url = result["stub_url"]
+        self.assertRegex(stub_url, r"^http://127\.0\.0\.1:\d+/[0-9a-f]{32}/stub\.wav$")
+        self.assertEqual(result["duration"], 60.0)
+        message = "diop: serving the stub for first video.mp4 at %s (60.0s)" % stub_url
+        self.assertEqual(self.levels_of(message), ["info"])
+
+    def test_the_stub_url_serves_the_silent_wav(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        expected = stub.wav_header(4000) + stub.SILENCE_BYTE * 4000
+        status, headers, body = self.get(stub_url)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "audio/wav")
+        self.assertEqual(headers.get("Accept-Ranges"), "bytes")
+        self.assertEqual(headers.get("Content-Length"), str(len(expected)))
+        self.assertEqual(body, expected)
+
+        status, headers, body = self.get(stub_url, method="HEAD")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Length"), str(len(expected)))
+        self.assertEqual(body, b"")
+
+        status, headers, body = self.get(stub_url, headers={"Range": "bytes=44-53"})
+        self.assertEqual(status, 206)
+        self.assertEqual(headers.get("Content-Range"), "bytes 44-53/%d" % len(expected))
+        self.assertEqual(body, stub.SILENCE_BYTE * 10)
+
+    def test_the_media_server_still_serves_the_real_file(self):
+        session, result = self.start_with_duration(0.5)
+        content_id = self.clients[0].payloads(namespace=const.NS_MEDIA, kind="LOAD")[0]["media"]["contentId"]
+        self.assertTrue(content_id.endswith("/first%20video.mp4"), content_id)
+        self.assertNotEqual(content_id, result["stub_url"])
+        status, headers, body = self.get(content_id)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "video/mp4")
+        self.assertEqual(body, b"0" * 4096)
+
+    def test_teardown_stops_the_stub_server(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        self.assertTrue(self.reachable(stub_url))
+        session.stop()
+        self.assertFalse(self.reachable(stub_url))
+        self.assert_port_closed(self.stub_port(stub_url))
+
+    def test_the_prepared_duration_wins_over_the_caller_duration(self):
+        session = self.make_session(prepare=self.duration_prepare(60.0))
+        result = session.start(self.path("first video.mp4"), duration=30.0)
+        self.assertEqual(result["duration"], 60.0)
+        stub_lines = [line for line in self.logs if line.startswith("diop: serving the stub")]
+        self.assertEqual(len(stub_lines), 1)
+        self.assertTrue(stub_lines[0].endswith("(60.0s)"), stub_lines[0])
+
+    def test_the_caller_duration_is_used_when_the_probed_one_is_unknown(self):
+        session = self.make_session()
+        result = session.start(self.path("first video.mp4"), duration=30.0)
+        self.assertEqual(result["duration"], 30.0)
+        self.assertIsNotNone(result["stub_url"])
+        self.assertEqual(self.get(result["stub_url"])[0], 200)
+
+    def test_without_a_duration_there_is_no_stub_player(self):
+        session = self.make_session()
+        result = session.start(self.path("first video.mp4"))
+        self.assertEqual(result, {"stub_url": None, "duration": None})
+        needle = "diop: no stub player for first video.mp4: its duration is unknown"
+        self.assertEqual(self.levels_of(needle), ["info"])
+        self.assertEqual([line for line in self.logs if "serving the stub" in line], [])
+        self.assertIsNone(session._stub_server)
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        self.emit_state(client, "PAUSED")
+        session.stop()
+        self.assertEqual(self.kodi_player.calls, [])
+
+    def test_manager_cast_reports_the_stub_url_and_the_duration(self):
+        manager = SessionManager(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1", log=self.log,
+                                 client_factory=self.factory, prepare=self.duration_prepare(0.5),
+                                 kodi_player=self.kodi_player)
+        self.addCleanup(manager.stop)
+        result = manager.cast(self.path("first video.mp4"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["duration"], 0.5)
+        self.assertRegex(result["stub_url"], r"^http://127\.0\.0\.1:\d+/[0-9a-f]{32}/stub\.wav$")
+        self.assertEqual(self.get(result["stub_url"])[0], 200)
+
+    def test_a_cast_pause_pauses_kodi_once(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        self.assertEqual(self.kodi_player.calls, [])
+        self.emit_state(client, "PAUSED")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause"]))
+        self.emit_state(client, "PAUSED")
+        self.assertEqual(self.kodi_player.calls, [("pause", stub_url)])
+
+    def test_a_cast_resume_from_paused_resumes_kodi(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        self.emit_state(client, "PAUSED")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause"]))
+        self.emit_state(client, "PLAYING")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause", "resume"]))
+        self.assertEqual(self.kodi_player.urls(), [stub_url, stub_url])
+
+    def test_buffering_and_the_first_playing_touch_no_kodi_player(self):
+        session, result = self.start_with_duration(0.5)
+        client = self.clients[0]
+        self.emit_state(client, "BUFFERING")
+        self.emit_state(client, "PLAYING")
+        self.assertEqual(self.kodi_player.calls, [])
+
+    def test_a_cast_resume_through_buffering_resumes_kodi_once(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PAUSED")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause"]))
+        self.emit_state(client, "BUFFERING")
+        self.assertEqual(self.kodi_player.calls, [("pause", stub_url)])
+        self.emit_state(client, "PLAYING")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause", "resume"]))
+        self.emit_state(client, "PLAYING")
+        self.emit_state(client, "BUFFERING")
+        self.assertEqual(self.kodi_player.calls, [("pause", stub_url), ("resume", stub_url)])
+
+    def test_a_kodi_failure_is_logged_at_warning(self):
+        session, result = self.start_with_duration(0.5)
+
+        def broken(url):
+            raise RuntimeError("kaboom")
+
+        self.kodi_player.pause = broken
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        self.emit_state(client, "PAUSED")
+        self.assertTrue(wait_for(lambda: self.levels_of("diop: kodi pause failed") == ["warning"]))
+        line = [message for message in self.logs if "diop: kodi pause failed" in message][0]
+        self.assertIn("kaboom", line)
+
+    def test_cast_idle_calls_kodi_stop_before_the_stub_server_closes(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        self.kodi_player.observe = self.reachable
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        self.emit_state(client, "IDLE", idleReason="FINISHED")
+        self.assertTrue(wait_for(lambda: session.status()["state"] == const.STATE_IDLE))
+        self.assertEqual(self.kodi_player.calls, [("stop", stub_url)])
+        self.assertEqual(self.kodi_player.observed, [("stop", True)])
+        self.assertFalse(self.reachable(stub_url))
+
+    def test_stop_calls_kodi_stop_once(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        self.kodi_player.observe = self.reachable
+        session.stop()
+        self.assertEqual(self.kodi_player.calls, [("stop", stub_url)])
+        self.assertEqual(self.kodi_player.observed, [("stop", True)])
+        session.stop()
+        self.assertEqual(self.kodi_player.calls, [("stop", stub_url)])
+
+    def test_a_lost_connection_calls_kodi_stop_once(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        self.clients[0].disconnect("heartbeat timeout")
+        self.assertTrue(wait_for(lambda: session.status()["state"] == const.STATE_FAILED))
+        self.assertEqual(self.kodi_player.calls, [("stop", stub_url)])
+
+    def test_a_session_without_a_stub_never_touches_kodi(self):
+        session = self.make_session()
+        session.start(self.path("first video.mp4"))
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        self.emit_state(client, "PAUSED")
+        self.emit_state(client, "IDLE", idleReason="CANCELLED")
+        self.assertTrue(wait_for(lambda: session.status()["state"] == const.STATE_IDLE))
+        self.assertEqual(self.kodi_player.calls, [])
+
+    def test_a_session_without_a_kodi_player_is_tolerated(self):
+        session = self.make_session(prepare=self.duration_prepare(0.5), kodi_player=None)
+        result = session.start(self.path("first video.mp4"))
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        self.emit_state(client, "PAUSED")
+        session.kodi_event("resumed", result["stub_url"])
+        self.assertTrue(wait_for(lambda: client.payloads(namespace=const.NS_MEDIA, kind="PLAY")))
+        session.stop()
+        self.assertEqual(session.status()["state"], const.STATE_IDLE)
+        self.assertEqual([line for line in self.logs if "failed" in line], [])
+
+    def test_kodi_paused_sends_a_media_pause_request(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        session.kodi_event("paused", stub_url)
+        self.assertTrue(wait_for(lambda: client.payloads(namespace=const.NS_MEDIA, kind="PAUSE")))
+        pause = client.payloads(namespace=const.NS_MEDIA, kind="PAUSE")[0]
+        self.assertEqual(pause["mediaSessionId"], 99)
+        self.assertIn(((const.NS_MEDIA, "PAUSE"), const.MEDIA_COMMAND_TIMEOUT), client.request_timeouts)
+        self.assertEqual([item[0] for item in client.requests if item[2].get("type") == "PAUSE"],
+                         ["transport-1"])
+        # The answering MEDIA_STATUS pauses Kodi once and does not loop the mirror.
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause"]))
+        self.assertEqual(self.kodi_player.urls(), [stub_url])
+
+    def test_kodi_resumed_while_the_cast_is_paused_sends_a_play(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PAUSED")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause"]))
+        session.kodi_event("resumed", stub_url)
+        self.assertTrue(wait_for(lambda: client.payloads(namespace=const.NS_MEDIA, kind="PLAY")))
+        play = client.payloads(namespace=const.NS_MEDIA, kind="PLAY")[0]
+        self.assertEqual(play["mediaSessionId"], 99)
+        self.assertIn(((const.NS_MEDIA, "PLAY"), const.MEDIA_COMMAND_TIMEOUT), client.request_timeouts)
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause", "resume"]))
+
+    def test_kodi_resumed_after_a_buffering_that_followed_a_pause_sends_a_play(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PAUSED")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause"]))
+        self.emit_state(client, "BUFFERING")
+        session.kodi_event("resumed", stub_url)
+        self.assertTrue(wait_for(lambda: client.payloads(namespace=const.NS_MEDIA, kind="PLAY")))
+        self.assertEqual(len(client.payloads(namespace=const.NS_MEDIA, kind="PLAY")), 1)
+
+    def test_kodi_resumed_after_the_cast_resumed_sends_nothing(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PAUSED")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause"]))
+        self.emit_state(client, "BUFFERING")
+        self.emit_state(client, "PLAYING")
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause", "resume"]))
+        session.kodi_event("resumed", stub_url)
+        session.kodi_event("started", stub_url)
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="PLAY"), [])
+        self.assertEqual(self.kodi_player.kinds(), ["pause", "resume"])
+
+    def test_kodi_started_while_the_cast_is_paused_sends_a_play(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PAUSED")
+        session.kodi_event("started", stub_url)
+        self.assertTrue(wait_for(lambda: client.payloads(namespace=const.NS_MEDIA, kind="PLAY")))
+        self.assertEqual(len(client.payloads(namespace=const.NS_MEDIA, kind="PLAY")), 1)
+
+    def test_kodi_started_or_resumed_while_the_cast_plays_sends_nothing(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        session.kodi_event("started", stub_url)
+        session.kodi_event("resumed", stub_url)
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="PLAY"), [])
+        self.assertEqual(self.kodi_player.calls, [])
+
+    def test_kodi_stopped_stops_the_cast(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        session.kodi_event("stopped", stub_url)
+        self.assertEqual(self.logs.count("diop: stub stopped, stopping the cast"), 1)
+        self.assertEqual(self.levels_of("diop: stub stopped, stopping the cast"), ["info"])
+        self.assertEqual(session.status()["state"], const.STATE_STOPPING)
+        self.assertTrue(wait_for(lambda: session.status()["state"] == const.STATE_IDLE))
+        self.assertEqual(len(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")), 1)
+        self.assertEqual(self.kodi_player.calls, [("stop", stub_url)])
+        self.assertFalse(self.reachable(stub_url))
+        session.kodi_event("ended", stub_url)
+        self.assertEqual(self.kodi_player.calls, [("stop", stub_url)])
+        self.assertEqual(session.status()["state"], const.STATE_IDLE)
+
+    def test_kodi_ended_stops_the_cast(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        session.kodi_event("ended", stub_url)
+        self.assertEqual(self.logs.count("diop: stub ended, stopping the cast"), 1)
+        self.assertEqual(self.levels_of("diop: stub ended, stopping the cast"), ["info"])
+        self.assertTrue(wait_for(lambda: session.status()["state"] == const.STATE_IDLE))
+        self.assertEqual(len(client.payloads(namespace=const.NS_RECEIVER, kind="STOP")), 1)
+        self.assertEqual(self.kodi_player.calls, [("stop", stub_url)])
+
+    def test_a_kodi_event_for_another_url_is_ignored(self):
+        session, result = self.start_with_duration(0.5)
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        session.kodi_event("paused", "http://127.0.0.1:1/deadbeef/stub.wav")
+        session.kodi_event("stopped", "file:///media/movies/film.mp4")
+        self.assertEqual(client.payloads(namespace=const.NS_MEDIA, kind="PAUSE"), [])
+        self.assertEqual(session.status()["state"], const.STATE_PLAYING)
+        self.assertEqual(self.kodi_player.calls, [])
+
+    def test_kodi_events_before_the_stub_exists_are_ignored(self):
+        session = self.make_session()
+        session.kodi_event("paused", "http://127.0.0.1:1/abc/stub.wav")
+        session.kodi_event("stopped", "http://127.0.0.1:1/abc/stub.wav")
+        self.assertEqual(session.status(), {"state": const.STATE_IDLE, "file": None})
+        self.assertEqual(self.clients, [])
+        self.assertEqual(self.kodi_player.calls, [])
+
+    def test_kodi_events_after_teardown_are_ignored(self):
+        session, result = self.start_with_duration(0.5)
+        stub_url = result["stub_url"]
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        session.stop()
+        requests_before = len(client.requests)
+        for kind in ("paused", "resumed", "started", "stopped", "ended"):
+            with self.subTest(kind=kind):
+                session.kodi_event(kind, stub_url)
+        self.assertEqual(len(client.requests), requests_before)
+        self.assertEqual(session.status()["state"], const.STATE_IDLE)
+        self.assertEqual(self.kodi_player.kinds().count("stop"), 1)
+        self.assertEqual([line for line in self.logs
+                          if line.startswith("diop: media PLAY")
+                          or line.startswith("diop: media PAUSE")], [])
+
+    def test_manager_forwards_kodi_events_to_the_active_session(self):
+        manager = SessionManager(self.tmpdir, "127.0.0.1", bind_host="127.0.0.1", log=self.log,
+                                 client_factory=self.factory, prepare=self.duration_prepare(0.5),
+                                 kodi_player=self.kodi_player)
+        self.addCleanup(manager.stop)
+        manager.kodi_event("paused", "http://127.0.0.1:1/abc/stub.wav")
+        result = manager.cast(self.path("first video.mp4"))
+        client = self.clients[0]
+        self.emit_state(client, "PLAYING")
+        manager.kodi_event("paused", result["stub_url"])
+        self.assertTrue(wait_for(lambda: client.payloads(namespace=const.NS_MEDIA, kind="PAUSE")))
+        self.assertTrue(wait_for(lambda: self.kodi_player.kinds() == ["pause"]))
 
 
 if __name__ == "__main__":

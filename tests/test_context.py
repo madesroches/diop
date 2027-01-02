@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+import urllib.parse
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ADDON_DIR = os.path.join(REPO_ROOT, "plugin.video.diop")
@@ -42,6 +43,30 @@ class ContextTest(unittest.TestCase):
         self.target = {"path": "/media/movies/film.mkv", "title": None}
         context.main()
         self.assertEqual(self.plugin_urls, [control.cast_url("/media/movies/film.mkv")])
+        self.assertEqual(self.notifications, [])
+
+    def test_a_listitem_with_art_and_duration_carries_them_in_the_url(self):
+        self.target = {"path": "/media/movies/film.mkv", "title": "Film",
+                       "duration": 7200, "art": {"poster": "http://x/p.jpg",
+                                                  "fanart": "http://x/f.jpg"}}
+        context.main()
+        self.assertEqual(self.plugin_urls,
+                         [control.cast_url("/media/movies/film.mkv", "Film", duration=7200,
+                                           art={"poster": "http://x/p.jpg",
+                                                "fanart": "http://x/f.jpg"})])
+        params = urllib.parse.parse_qs(self.plugin_urls[0].split("?", 1)[1])
+        self.assertEqual(params["duration"], ["7200.000"])
+        self.assertEqual(params["art.poster"], ["http://x/p.jpg"])
+        self.assertEqual(params["art.fanart"], ["http://x/f.jpg"])
+        self.assertEqual(self.notifications, [])
+
+    def test_a_listitem_without_art_or_duration_still_produces_the_plain_url(self):
+        self.target = {"path": "/media/movies/film.mkv", "title": "Film", "duration": None,
+                       "art": None}
+        context.main()
+        self.assertEqual(self.plugin_urls, [control.cast_url("/media/movies/film.mkv", "Film")])
+        params = urllib.parse.parse_qs(self.plugin_urls[0].split("?", 1)[1])
+        self.assertEqual(list(params), ["mode", "path", "title"])
         self.assertEqual(self.notifications, [])
 
     def test_no_listitem_notifies_that_there_is_no_file_to_cast(self):

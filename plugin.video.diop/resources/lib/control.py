@@ -84,7 +84,15 @@ class ControlHandler(BaseHTTPRequestHandler):
                     or not math.isfinite(start_time) or start_time < 0):
                 self._send_json(400, {"ok": False, "error": "invalid start_time"})
                 return
-            result = self.manager.cast(path, title=title, start_time=float(start_time))
+            duration = body.get("duration")
+            if duration is not None:
+                if (isinstance(duration, bool) or not isinstance(duration, (int, float))
+                        or not math.isfinite(duration) or duration <= 0):
+                    self._send_json(400, {"ok": False, "error": "invalid duration"})
+                    return
+                duration = float(duration)
+            result = self.manager.cast(path, title=title, start_time=float(start_time),
+                                       duration=duration)
         except Exception as error:
             self.log("diop: control /cast failed: %s" % error, "error")
             result = {"ok": False, "error": str(error)}
@@ -210,19 +218,25 @@ def _error_text(body):
     return None
 
 
-def cast_url(path, title=None, start_time=None):
-    """Return the plugin:// URL that casts path, with the optional title and resume offset."""
+def cast_url(path, title=None, start_time=None, duration=None, art=None):
+    """Return the plugin:// URL that casts path, with its optional metadata parameters."""
     params = {"mode": "cast", "path": path}
     if title:
         params["title"] = title
     if start_time:
         params["start_time"] = "%.3f" % start_time
+    if duration:
+        params["duration"] = "%.3f" % duration
+    for key in sorted(art or {}):
+        value = (art or {}).get(key)
+        if isinstance(value, str) and value:
+            params["art." + key] = value
     return const.PLUGIN_URL + "?" + urllib.parse.urlencode(params)
 
 
-def cast_path(control_json_path, path, title=None, start_time=0.0):
+def cast_path(control_json_path, path, title=None, start_time=0.0, duration=None):
     """Ask the service to cast path at start_time; return the reply or raise ControlError."""
-    payload = {"path": path, "title": title, "start_time": start_time}
+    payload = {"path": path, "title": title, "start_time": start_time, "duration": duration}
     result = _request(control_json_path, "POST", "/cast", payload, const.CAST_REQUEST_TIMEOUT)
     if not result.get("ok"):
         raise ControlError(result.get("error") or "Diop could not start the cast")

@@ -12,7 +12,8 @@ def main():
     if not target or not target.get("path"):
         kodi.notify("No file to cast")
         return
-    kodi.run_plugin(control.cast_url(target["path"], target.get("title")))
+    kodi.run_plugin(control.cast_url(target["path"], target.get("title"),
+                                     duration=target.get("duration"), art=target.get("art")))
 
 
 if __name__ == "__main__":

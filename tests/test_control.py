@@ -26,8 +26,8 @@ class FakeManager:
         self.stop_result = {"ok": True}
         self.cast_error = None
 
-    def cast(self, path, title=None, start_time=0.0):
-        self.cast_calls.append((path, title, start_time))
+    def cast(self, path, title=None, start_time=0.0, duration=None):
+        self.cast_calls.append((path, title, start_time, duration))
         if self.cast_error is not None:
             raise self.cast_error
         return self.cast_result
@@ -65,6 +65,47 @@ class CastUrlTest(unittest.TestCase):
         self.assertEqual(params["title"], ["A Film"])
         self.assertEqual(params["start_time"], ["12.500"])
 
+    def test_cast_url_carries_duration_only_when_given(self):
+        path = "/media/film.mp4"
+        self.assertEqual(list(urllib.parse.parse_qs(control.cast_url(path).split("?", 1)[1])),
+                         ["mode", "path"])
+        self.assertEqual(list(urllib.parse.parse_qs(
+            control.cast_url(path, duration=0).split("?", 1)[1])), ["mode", "path"])
+        params = urllib.parse.parse_qs(control.cast_url(path, duration=7234.5).split("?", 1)[1])
+        self.assertEqual(list(params), ["mode", "path", "duration"])
+        self.assertEqual(params["duration"], ["7234.500"])
+
+    def test_cast_url_carries_each_art_key_sorted_and_quoted(self):
+        art = {"poster": "http://image.tmdb.org/t/p/w500/a b&c.jpg",
+               "fanart": "http://image.tmdb.org/t/p/w1280/fan.jpg",
+               "thumb": "",
+               "banner": None,
+               "clearlogo": 5}
+        url = control.cast_url("/media/film.mp4", art=art)
+        query = url.split("?", 1)[1]
+        params = urllib.parse.parse_qs(query)
+        self.assertEqual(list(params), ["mode", "path", "art.fanart", "art.poster"])
+        self.assertEqual(params["art.poster"], [art["poster"]])
+        self.assertEqual(params["art.fanart"], [art["fanart"]])
+        self.assertIn("art.poster=http%3A%2F%2Fimage.tmdb.org", query)
+        self.assertNotIn("art.thumb", query)
+        self.assertNotIn("art.banner", query)
+        self.assertNotIn("art.clearlogo", query)
+        self.assertEqual(url.count("&"), 3)
+
+    def test_cast_url_with_no_art_entries_is_the_plain_url(self):
+        path = "/media/film.mp4"
+        for art in (None, {}, {"poster": ""}, {"poster": None}):
+            with self.subTest(art=art):
+                self.assertEqual(control.cast_url(path, art=art), control.cast_url(path))
+
+    def test_cast_url_keeps_every_parameter_together(self):
+        url = control.cast_url("/media/film.mp4", title="A Film", start_time=12.5, duration=12.5,
+                               art={"poster": "http://x/p.jpg"})
+        params = urllib.parse.parse_qs(url.split("?", 1)[1])
+        self.assertEqual(list(params), ["mode", "path", "title", "start_time", "duration",
+                                        "art.poster"])
+
 
 class ControlTest(unittest.TestCase):
     def setUp(self):
@@ -99,11 +140,16 @@ class ControlTest(unittest.TestCase):
     def test_cast_path_reaches_the_manager(self):
         self.assertEqual(control.cast_path(self.control_json, "/media/first video.mp4",
                                            title="First", start_time=12.5), {"ok": True})
-        self.assertEqual(self.manager.cast_calls, [("/media/first video.mp4", "First", 12.5)])
+        self.assertEqual(self.manager.cast_calls, [("/media/first video.mp4", "First", 12.5, None)])
 
     def test_cast_path_defaults_title_to_none_and_start_time_to_zero(self):
         self.assertEqual(control.cast_path(self.control_json, "/media/first video.mp4"), {"ok": True})
-        self.assertEqual(self.manager.cast_calls, [("/media/first video.mp4", None, 0.0)])
+        self.assertEqual(self.manager.cast_calls, [("/media/first video.mp4", None, 0.0, None)])
+
+    def test_cast_path_sends_the_duration(self):
+        self.assertEqual(control.cast_path(self.control_json, "/media/film.mp4", duration=12.5),
+                         {"ok": True})
+        self.assertEqual(self.manager.cast_calls, [("/media/film.mp4", None, 0.0, 12.5)])
 
     def test_cast_path_reports_a_service_error(self):
         self.manager.cast_result = {"ok": False,
@@ -148,7 +194,7 @@ class ControlTest(unittest.TestCase):
         code, reply = self.post_cast({"path": "/media/a.mp4", "title": None})
         self.assertEqual(code, 200)
         self.assertTrue(reply["ok"])
-        self.assertEqual(self.manager.cast_calls, [("/media/a.mp4", None, 0.0)])
+        self.assertEqual(self.manager.cast_calls, [("/media/a.mp4", None, 0.0, None)])
 
     def test_cast_with_an_invalid_start_time_is_rejected(self):
         cases = (
@@ -169,7 +215,38 @@ class ControlTest(unittest.TestCase):
         code, reply = self.post_cast({"path": "/media/a.mp4"})
         self.assertEqual(code, 200)
         self.assertTrue(reply["ok"])
-        self.assertEqual(self.manager.cast_calls, [("/media/a.mp4", None, 0.0)])
+        self.assertEqual(self.manager.cast_calls, [("/media/a.mp4", None, 0.0, None)])
+
+    def test_cast_with_an_invalid_duration_is_rejected(self):
+        cases = (
+            ("a boolean", json.dumps({"path": "/media/a.mp4", "duration": True}).encode()),
+            ("a numeric string", json.dumps({"path": "/media/a.mp4", "duration": "10"}).encode()),
+            ("zero", json.dumps({"path": "/media/a.mp4", "duration": 0}).encode()),
+            ("a negative number", json.dumps({"path": "/media/a.mp4", "duration": -1}).encode()),
+            ("an infinite number", b'{"path": "/media/a.mp4", "duration": 1e400}'),
+        )
+        for label, body in cases:
+            with self.subTest(case=label):
+                code, reply = self.post_cast(body)
+                self.assertEqual(code, 400)
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["error"], "invalid duration")
+        self.assertEqual(self.manager.cast_calls, [])
+
+    def test_cast_duration_absent_or_null_is_none(self):
+        for body in ({"path": "/media/a.mp4"}, {"path": "/media/a.mp4", "duration": None}):
+            with self.subTest(body=body):
+                self.manager.cast_calls.clear()
+                code, reply = self.post_cast(body)
+                self.assertEqual(code, 200)
+                self.assertTrue(reply["ok"])
+                self.assertEqual(self.manager.cast_calls, [("/media/a.mp4", None, 0.0, None)])
+
+    def test_cast_duration_is_forwarded(self):
+        code, reply = self.post_cast({"path": "/media/a.mp4", "duration": 12.5})
+        self.assertEqual(code, 200)
+        self.assertTrue(reply["ok"])
+        self.assertEqual(self.manager.cast_calls, [("/media/a.mp4", None, 0.0, 12.5)])
 
     def test_unknown_endpoint_is_404(self):
         with self.assertRaises(urllib.error.HTTPError) as context:

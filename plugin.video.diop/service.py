@@ -28,10 +28,13 @@ def _remove_control_json(path):
 def main():
     kodi.ensure_addon_data_dir()
     settings = kodi.settings()
+    bridge = kodi.KodiPlayerBridge(kodi.log)
     manager = SessionManager(settings["library_dir"], settings["device_host"],
                              bind_host=settings["bind_host"], log=kodi.log,
                              ffmpeg=settings["ffmpeg_path"],
-                             roots=lambda: kodi.cast_roots(settings["library_dir"]))
+                             roots=lambda: kodi.cast_roots(settings["library_dir"]),
+                             kodi_player=bridge)
+    bridge.set_handler(manager.kodi_event)
     server = ControlServer(manager, log=kodi.log)
     control_json = kodi.control_json_path()
     server.start()

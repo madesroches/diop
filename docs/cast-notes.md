@@ -40,7 +40,8 @@ placeholder sections the measurements and the two cheap experiments fill in on r
   resume offset (`0` unless the cast was started mid-file; see "Resume offset (LOAD currentTime)"
   below), and `STOP` with `mediaSessionId`. Replies and updates are `MEDIA_STATUS` with
   `status[].mediaSessionId`, `playerState`, `idleReason`, `currentTime`, and for the Default Media
-  Receiver also `extendedStatus`. See "Transient IDLE after LOAD" below.
+  Receiver also `extendedStatus`. See "Transient IDLE after LOAD" below and "PLAY/PAUSE/STOP"
+  below for the transport requests the stub player mirrors.
 
 ## Receiver launch
 
@@ -155,13 +156,95 @@ H.264 + AC-3, synthesized with ffmpeg's `testsrc`/`sine` filters):
   on teardown — `%TEMP%\diop-remux-*` was empty before the cast and after the cast ended
   (`FINISHED` at +21 s) and after `stop()`.
 
+## PLAY/PAUSE/STOP
+
+The add-on used to send only `LOAD` and `STOP`. Kodi's stub player is now mirrored onto the
+transport (`resources/lib/session.py`), so three more media requests go through
+`CastClient.request()` on the app transport, each with a fresh `requestId` and a 5 s
+`MEDIA_COMMAND_TIMEOUT`:
+
+- media `PLAY {"mediaSessionId": ...}` and `PAUSE {"mediaSessionId": ...}` — sent when Kodi's
+  stub starts/resumes while the Cast session is `PAUSED`, or pauses while it is not, and mirrored
+  back the other way with `Player.PlayPause` when the receiver reports `PAUSED`/`PLAYING`.
+- media `STOP {"mediaSessionId": ...}` — unchanged, still what `stop()` and a stub stop send.
+
+`cast.EXPECTED_REPLIES` pins both new requests to `("MEDIA_STATUS",)`, so a `PLAY_ERROR` or a
+wrong-type reply raises `CastError` naming the failure instead of being taken for a status
+update. The receiver's answering `MEDIA_STATUS` is what moves the remembered player state, and
+the mirror only acts on a *transition* (`PLAYING -> PAUSED`, `PAUSED -> PLAYING`), so an answer
+never loops back onto Kodi.
+
+- Media `PLAY`/`PAUSE` observed on the Google TV Streamer (`192.168.2.157`):
+  (fill in from the live run: payload, `requestId`, the `MEDIA_STATUS` it is answered with and its
+  latency)
+
+## Stub stream (WAV silence)
+
+While a cast runs, Kodi plays a synthetic silent WAV served from `127.0.0.1`
+(`resources/lib/stub.py`), so a remote such as Yatse sees a player with the item's title, art and
+real duration; the two sides then mirror pause/resume/stop. The container is 8-bit **unsigned**
+mono PCM at 8000 Hz, silence being the `0x80` mid-scale byte:
+
+| Offset | Bytes | Content |
+|---|---|---|
+| 0 | 4 | `RIFF` |
+| 4 | 4 | `36 + data_size` (little-endian uint32) |
+| 8 | 4 | `WAVE` |
+| 12 | 4 | `fmt ` |
+| 16 | 4 | `16` |
+| 20 | 2 | `1` (PCM) |
+| 22 | 2 | `1` (mono) |
+| 24 | 4 | `8000` (sample rate) |
+| 28 | 4 | `8000` (byte rate) |
+| 32 | 2 | `1` (block align) |
+| 34 | 2 | `8` (bits per sample) |
+| 36 | 4 | `data` |
+| 40 | 4 | `data_size` |
+| 44 | `data_size` | `0x80` fill |
+
+- `data_size = round(duration * 8000)` samples, rounded up to an even count (RIFF chunks are
+  padded; the extra sample is 125 µs of silence). 8000 bytes per second means a 2-hour film
+  advertises 57.6 MB that never exists on disk; the file's duration *is* its `data` chunk size,
+  seeking is a byte offset, and a `Range` request at any offset is either a slice of the 44-byte
+  header or `b"\x80" * n`. Nothing is encoded or decoded: no ffmpeg and no temp file.
+- The two uint32 chunk sizes cap a stub at ~149 hours: `MAX_DATA_SIZE = 4294967258`, the largest
+  **even** data size whose `36 + data_size` still fits a uint32. A longer duration is clamped and
+  logged at `warning` through the stub's `log` callable.
+- The duration comes from ffprobe first (`format.Plan.duration`: `format.duration`, else the first
+  stream's `duration`), then from the caller's listitem (`/cast`'s `duration`). With neither there
+  is no stub server, `stub_url` is `None` in the `/cast` reply, and the cast behaves as it did
+  before (`diop: no stub player for <name>: its duration is unknown` at `info`).
+- One `MediaServer` per cast serves it on `127.0.0.1:0` (only Kodi on this machine fetches it, so
+  it is never exposed on the LAN) at its own `/<32 hex token>/stub.wav` path; the reply carries
+  `http://127.0.0.1:<port>/<token>/stub.wav` as `stub_url`, and the plugin hands that URL to Kodi
+  (`xbmcplugin.setResolvedUrl` when Kodi gave a handle, `xbmc.Player().play` when it did not).
+
+Measured on the Google TV Streamer (`192.168.2.157`), live run from Windows Python with the
+add-on symlinked into Kodi 21:
+
+- `kodi.log` lines: `diop: serving the stub for <name> at http://127.0.0.1:<port>/<token>/stub.wav
+  (<duration>s)`, debug
+  `diop: media 127.0.0.1 - "GET /<token>/stub.wav HTTP/1.1" 206` and the same `HEAD` line:
+  (fill in from the live run)
+- Which Kodi player opened the stub — `Player.GetActivePlayers` `{playerid, type}` (audio or
+  video) and whether the screen is black:
+  (fill in from the live run)
+- `Player.GetItem` `file` / `title` / duration for the stub, and what the library machine's
+  screen shows during a cast:
+  (fill in from the live run)
+- States across a cast, a pause from Yatse, a pause from the TV, and a stop from Kodi:
+  (fill in from the live run)
+
 ## Media server
 
 - `ThreadingHTTPServer` bound to `(lan_ip, 0)`; `lan_ip` is the `bind_host` setting when set,
   otherwise the address the kernel routes toward `device_host:8009`.
-- One server, one token per cast: `url_path = /<32 hex chars>/<quoted file name>`. GET and HEAD
-  only, exact path match, `Range: bytes=start-end | start- | -suffix`, 64 KiB streaming chunks,
-  `Accept-Ranges: bytes`, 416 with `Content-Range: bytes */<size>` when unsatisfiable.
+- One LAN media server (the real file) plus one loopback stub server (the silent WAV) per cast,
+  each serving exactly one resource at its own `/<32 hex chars>/<quoted name>` token path
+  (`FileSource` on the LAN, `stub.SilenceStub` on `127.0.0.1`). GET and HEAD only, exact path
+  match, `Range: bytes=start-end | start- | -suffix`, 64 KiB streaming chunks, `Accept-Ranges:
+  bytes`, 416 with `Content-Range: bytes */<size>` when unsatisfiable; both are closed on
+  teardown.
 
 ## Measurements (fill in from kodi.log `diop:` lines)
 
