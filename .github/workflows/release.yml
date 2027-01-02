@@ -38,13 +38,19 @@ jobs:
         env:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
-          existing="$(git ls-remote --tags origin "refs/tags/${TAG}")"
+          existing="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
           if [ -z "${existing}" ]; then
             git tag "${TAG}"
             git push origin "refs/tags/${TAG}"
             echo "tagged ${TAG}"
           else
-            sha="${existing%%[[:space:]]*}"
+            # An annotated tag advertises the tag object plus its peeled commit
+            # (refs/tags/<TAG>^{}); compare the commit, falling back to the only
+            # sha a lightweight tag shows.
+            sha="$(printf '%s\n' "${existing}" | awk -v tag="refs/tags/${TAG}" '
+              $2 == tag "^{}" {peeled = $1}
+              $2 == tag {plain = $1}
+              END {if (peeled != "") print peeled; else print plain}')"
             if [ "${sha}" = "${GITHUB_SHA}" ]; then
               echo "${TAG} already points at ${GITHUB_SHA}; not retagging"
             else
