@@ -324,8 +324,12 @@ class MediaRenderer:
     def _reanchor(self, status, state, now):
         """Move the position anchor to a new reported current_time and freeze or run it."""
         duration = status.get("duration")
+        # A status that names another file's path is the previous cast still running: its
+        # duration belongs to that file and must not be carried over to this URI.
+        reported_path = status.get("path")
         if (not isinstance(duration, bool) and isinstance(duration, (int, float))
-                and math.isfinite(duration) and duration > 0):
+                and math.isfinite(duration) and duration > 0
+                and (reported_path is None or reported_path == self._path)):
             self._session_duration = float(duration)
         reported = status.get("current_time")
         if isinstance(reported, bool) or not isinstance(reported, (int, float)):
@@ -504,6 +508,7 @@ class MediaRenderer:
             self._position_stamp = None
             self._last_rel_time = 0.0
             self._duration = plan.duration
+            self._session_duration = None
         threading.Thread(target=self._cast_thread, args=(path, title, plan, token),
                          name="diop-renderer-cast", daemon=True).start()
         return {}
@@ -511,6 +516,13 @@ class MediaRenderer:
     def _cast_thread(self, path, title, plan, token):
         """Start the cast for a Play and clear the pending token when the call returns."""
         name = os.path.basename(path)
+        with self._lock:
+            superseded = self._pending != token
+        if superseded:
+            # A newer Play or a Stop superseded this cast before it reached the manager:
+            # starting it now would restart the cast the user just stopped.
+            self._log("diop: renderer dropping a superseded cast of %s" % name, "debug")
+            return
         try:
             result = self._manager.cast(path, title=title, start_time=0.0,
                                         duration=plan.duration, prepared=plan, stub=False)
@@ -529,7 +541,7 @@ class MediaRenderer:
 
     def _stop(self, arguments):
         # Stop aborts a cast still in flight: drop its pending token so the cast thread
-        # reports the abort as superseded instead of flagging the transport error.
+        # neither starts a cast nor flags the abort as a transport error.
         with self._lock:
             self._pending = None
         self._manager_command("stop")

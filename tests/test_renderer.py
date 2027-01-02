@@ -472,6 +472,21 @@ class PlayTest(RendererCase):
         self.assertEqual(info["CurrentTransportState"], "STOPPED")
         self.assertEqual(info["CurrentTransportStatus"], "OK")
 
+    def test_a_cast_superseded_by_a_stop_before_it_starts_never_casts(self):
+        renderer = self.make_renderer()
+        self.load_file(renderer, "film.mp4")
+        # Play's cast thread has not reached the manager yet: only its pending token exists.
+        with renderer._lock:
+            renderer._pending_counter += 1
+            token = renderer._pending_counter
+            renderer._pending = token
+        self.assertEqual(renderer.action("AVTransport", "Stop", {"InstanceID": "0"}), {})
+        path = self.real("film.mp4")
+        renderer._cast_thread(path, None, format.classify(path, ffmpeg="ffmpeg"), token)
+        self.assertEqual(self.manager.kinds(), ["stop"])
+        self.assertEqual(self.log_levels("dropping a superseded cast"), ["debug"])
+        self.assertEqual(self.transport_info(renderer)["CurrentTransportStatus"], "OK")
+
     def test_play_resumes_a_paused_cast_of_the_same_file(self):
         renderer = self.make_renderer()
         self.load_file(renderer, "film.mp4")
@@ -739,6 +754,23 @@ class PositionTest(RendererCase):
         self.assertEqual(answer["WriteStatus"], "NOT_IMPLEMENTED")
         self.assertEqual(answer["NextURI"], "")
         self.assertEqual(answer["NextURIMetaData"], "")
+
+    def test_a_previous_casts_duration_does_not_leak_into_a_newly_loaded_file(self):
+        renderer = self.make_renderer()
+        self.play_and_settle(renderer, state=const.STATE_PLAYING, current_time=30,
+                             duration=60.0)
+        self.load_file(renderer, "film one.mp4")
+        format.probe_streams = lambda path, ffmpeg=const.DEFAULT_FFMPEG: {
+            "format": {"duration": "120.0"},
+            "streams": [{"index": 0, "codec_type": "video", "codec_name": "h264",
+                         "disposition": {}}]}
+        self.play(renderer)
+        # The previous cast is still running and still reporting its own 60 s duration: a
+        # refresh inside Play's classification window must not hand it to the new file.
+        self.manager.set_status(state=const.STATE_PLAYING, file="film.mp4",
+                                path=self.real("film.mp4"), current_time=31, duration=60.0)
+        answer = renderer.action("AVTransport", "GetMediaInfo", {"InstanceID": "0"})
+        self.assertEqual(answer["MediaDuration"], "0:02:00")
 
     def test_rel_time_interpolates_while_playing_and_freezes_while_paused(self):
         renderer = self.make_renderer()
