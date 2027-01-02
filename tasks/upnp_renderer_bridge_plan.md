@@ -12,14 +12,6 @@ time/totaltime/speed, pause/seek/stop both ways and `getPlayingFile()` = the ite
 stream is involved. Measured in the #24 spike on Kodi 21.3 and 22.0-RC2
 (`docs/cast-notes.md` → "Spike: minimal UPnP MediaRenderer on Kodi (issue #24)").
 
-Two costs are accepted on purpose and recorded before any code (this PR):
-
-- Kodi's UPnP controller refuses to start without `services.upnpserver`, so enabling the bridge
-  turns on Kodi's DLNA library server on the LAN;
-- Kodi 21 "Omega" needs the renderer's GENA eventing (`SUBSCRIBE` + initial `NOTIFY` carrying
-  `SinkProtocolInfo`) because its controller never calls `ConnectionManager.GetProtocolInfo`
-  (xbmc/xbmc#29239).
-
 ## Current State
 
 - `plugin.video.diop/service.py:28-59` (`main`) reads settings once at startup, builds
@@ -75,8 +67,9 @@ service.py (setting on) ── starts ─┬─ ssdp.SsdpResponder   UDP :1900 m
   envelopes, GENA property-set XML and header parsing. Uses `const` only.
 - `resources/lib/renderer.py` — `MediaRenderer` (transport state, action handlers, GENA
   subscribers, one 0.5 s watch thread) and `RendererServer` (the HTTP server). Uses `upnp`,
-  `const`, `library`, `format`; talks to the cast only through `manager` and to the user only
-  through an injected `notify(message)`.
+  `const`, `library`, `format`; talks to the cast only through `manager`, to the user only
+  through an injected `notify(message)`, and classifies with the `ffmpeg` path from
+  `settings()["ffmpeg_path"]`.
 
 `const` gains the renderer's fixed facts: `RENDERER_FRIENDLY_NAME = "Diop (living-room TV)"`
 (fixed, because the user writes it into `playercorefactory.xml`), the device type and the three
@@ -140,28 +133,31 @@ opaque to us, posted exactly as given.
 ### `MediaRenderer` — the AVTransport state machine
 
 State under one lock: `uri`, `metadata`, `path` (the resolved local file), `title`, `duration`
-(from classification), `transport` (the last reported UPnP state), `error` (the `TransportStatus`
-flag: `OK` / `ERROR_OCCURED`), `speed`, `volume`, `mute`, and the subscriber table.
+(from classification), `transport` (the last reported UPnP state), `started` (whether `Play`
+began playback for the loaded URI), `error` (the `TransportStatus` flag: `OK` /
+`ERROR_OCCURED`), `speed`, `volume`, `mute`, and the subscriber table.
 
 `SetAVTransportURI(CurrentURI, CurrentURIMetaData)`:
 
 1. Reset `error` to `OK` and remember `uri`/`metadata`/`title` — the spike's pitfall: a
    `TransportStatus` left at `ERROR_OCCURED` makes the next `PlayFile` fail in `GetTransportInfo`.
-2. Resolve the file: from the DIDL `<item id>` (base64 of the local path) through
+2. Drop the previous cast's state: clear `path`/`duration`, clear `started`, and reset
+   `transport` to `NO_MEDIA_PRESENT` (the derived-state table's "URI loaded, no playback started
+   yet" row). The cast itself keeps running: Kodi always follows with `Play`, which supersedes
+   the active cast through `SessionManager`.
+3. Resolve the file: from the DIDL `<item id>` (base64 of the local path) through
    `library.resolve_path(roots, path)`, else from the percent-decoded last path segment of
    `CurrentURI` through `library.resolve_file(library_dir, name)`. `CurrentURI` points at Kodi's
    own UPnP server and may not be reachable from here; both routes use the allowlist helpers.
    Unresolvable → fault `716` Resource not found.
-3. Clear `path`/`duration`/`transport` (`NO_MEDIA_PRESENT` → set on success), and leave the cast
-   running: Kodi always follows with `Play`, which supersedes the active cast through
-   `SessionManager`.
 
 `Play(Speed)`: `Speed` outside `1`/`1/1` → fault `717`. No resolved `path` → fault `701`
 Transition not available. If the active cast is this path and paused → `manager.resume()`, answer
 at once (the spike's second pitfall: a second cast closes the live one). Otherwise classify with
-`format.classify(path)` right here: `REFUSE` → fault `701` with the reason logged, which is the
-measured path that makes Kodi show "Playback failed" beside diop's notification naming the codec.
-An accepted plan starts the cast on a `diop-renderer-cast` thread —
+`format.classify(path, ffmpeg=self._ffmpeg)` right here: `REFUSE` → call `notify(plan.reason)`
+beside the log line and fault `701`, which is the measured path that makes Kodi show "Playback
+failed" beside diop's notification naming the codec.
+An accepted plan sets `started` and starts the cast on a `diop-renderer-cast` thread —
 `manager.cast(path, title=title, start_time=0.0, duration=plan.duration, prepared=plan,
 stub=False)` — and answers `{}` at once; `GetTransportInfo` reports `TRANSITIONING` until the
 session reaches `playing`. A cast that fails later logs the error, calls `notify(message)` and
@@ -181,11 +177,16 @@ watch tick):
 | session state | reported `CurrentTransportState` |
 |---|---|
 | no URI / nothing resolved | `NO_MEDIA_PRESENT` |
+| URI loaded, no playback started yet (`started` false, whatever the session state) | `NO_MEDIA_PRESENT` |
 | `idle`, `failed`, `stopping`, **or a cast that ended while a URI is loaded** | `STOPPED` |
 | `connecting`, `launching`, `loading` | `TRANSITIONING` |
 | `playing` | `PLAYING` |
 | `paused` | `PAUSED_PLAYBACK` |
 | `buffering` | the last reported state when it is `PLAYING` or `PAUSED_PLAYBACK`, else `TRANSITIONING` |
+
+The `started` flag (`Play` sets it for the loaded URI, `SetAVTransportURI` clears it) is what
+separates the second row from `STOPPED` when a previous cast is still running or the session
+rests at `idle`.
 
 `GetPositionInfo` answers `Track` 1, `TrackDuration` (the session's duration, else the
 classification's, `H:MM:SS`), `TrackMetaData` and `TrackURI` echoed back (Kodi's `FollowQueue`
@@ -212,9 +213,13 @@ answer is never stale. `stop()` ends the thread.
 ### Session and manager additions (`session.py`)
 
 - `CastSession` keeps what UPnP needs, updated under `self._lock` in `_handle_media_state`:
-  `_current_time` (`status["currentTime"]`), `_duration` (`status["media"]["duration"]` when
-  present, kept once known). `status()` (`:66`) returns `{"state", "file", "current_time",
-  "duration"}` — the control server's `/status` gains the two keys and stays a valid answer.
+  `_current_time` (`status["currentTime"]`, initial `0`), `_duration` (`status["media"]["duration"]`
+  when present, kept once known, initial `None`). `status()` (`:66`) returns `{"state", "file",
+  "current_time", "duration"}` — the control server's `/status` gains the two keys and stays a
+  valid answer. `SessionManager.status()`'s no-cast answer gains the same two keys:
+  `{"state": const.STATE_IDLE, "file": None, "current_time": 0, "duration": None}`.
+  The existing exact-dict `status()`/`manager.status()` assertions in `tests/test_session.py` are
+  updated along with the new cases.
 - `CastSession.pause()`, `resume()`, `seek(seconds)` and `stop()` are the player surface. A new
   `_transport_request(kind, **extra)` sends one media `PAUSE`/`PLAY`/`SEEK
   {"currentTime": seconds}` request under `_mirror_lock` with `MEDIA_COMMAND_TIMEOUT`, raising
@@ -236,13 +241,18 @@ answer is never stale. `stop()` ends the thread.
   in `settings.xml`, default false, and `kodi.py`'s `settings()` returns it).
 - `main()` with the setting on: resolve `lan_ip = media_server.resolve_lan_ip(bind_host,
   device_host)`, build `MediaRenderer(manager, library_dir, roots=lambda: kodi.cast_roots(
-  library_dir), notify=kodi.notify, log=kodi.log)`, start `RendererServer(renderer, lan_ip,
-  log=kodi.log)` and `SsdpResponder(uuid, location, lan_ip, log=kodi.log)`, and log one info line
-  naming the friendly name and location. The `finally` stops SSDP, the renderer server and the
-  renderer before the control server, in that order. With the setting off nothing changes.
-- The bridge does not touch Kodi's UPnP settings: the user enables `services.upnp`,
-  `services.upnpserver` and `services.upnpcontroller` themselves (README), and the add-on neither
-  reads nor depends on Kodi's DLNA server beyond it having to be on.
+  library_dir), ffmpeg=settings["ffmpeg_path"], notify=kodi.notify, log=kodi.log)`, start
+  `RendererServer(renderer, lan_ip, log=kodi.log)` and `SsdpResponder(uuid, location, lan_ip,
+  log=kodi.log)`, and log one info line naming the friendly name and location. That startup runs
+  in its own `try/except Exception`: a failure (a bad `device_host` from `resolve_lan_ip`, a busy
+  UDP 1900 socket) logs at `error`, calls `kodi.notify` and leaves the bridge off with the
+  control server still running. The `finally` stops only what started: SSDP, the renderer server
+  and the renderer before the control server, in that order. With the setting off nothing changes.
+- Whether `services.upnp`, `services.upnpserver` and `services.upnpcontroller` are on while the
+  setting is on is readable through `kodi._jsonrpc("Settings.GetSettingValue", {"setting": …})`;
+  whether the service ships a startup warning for them stays a scope choice, and the three key
+  names are confirmed in Manual Verification step 1. diop does not configure Kodi's UPnP settings:
+  the user enables them (README).
 - The renderer's HTTP server is LAN-bound and unauthenticated, like the Cast receiver: the LAN is
   the trust boundary, and every path it names goes through `library.resolve_path`/`resolve_file`,
   so it can only cast allowlisted files to the configured `device_host`.
@@ -259,7 +269,9 @@ answer is never stale. `stop()` ends the thread.
 6. `kodi.py` + `settings.xml`: the `upnp_bridge` setting; `service.py`: start/stop the three
    pieces when it is on.
 7. Tests: `tests/test_upnp.py` (new), `tests/test_ssdp.py` (new), `tests/test_renderer.py` (new),
-   `tests/test_session.py` (the new session/manager methods).
+   `tests/test_session.py` (the new session/manager methods and the updated exact-dict
+   assertions), `tests/test_kodi.py` (`upnp_bridge` from the fake add-on), and a `getSettingBool`
+   on the shared fake `Addon` in `tests/fake_xbmc.py`.
 8. Version bump (`addon.xml` + `changelog.txt` top section, user-facing).
 9. Docs: `README.md`, `docs/design.md`, `docs/cast-notes.md`, `AGENTS.md`.
 10. `python3 -m unittest discover -s tests` and `python3 tools/build_repo.py --out dist`.
@@ -277,7 +289,7 @@ answer is never stale. `stop()` ends the thread.
 - `plugin.video.diop/resources/settings.xml`
 - `plugin.video.diop/addon.xml`, `plugin.video.diop/changelog.txt`
 - `tests/test_upnp.py`, `tests/test_ssdp.py`, `tests/test_renderer.py` (new),
-  `tests/test_session.py`
+  `tests/test_session.py`, `tests/test_kodi.py`, `tests/fake_xbmc.py`
 - `README.md`, `docs/design.md`, `docs/cast-notes.md`, `AGENTS.md`
 
 ## Trade-offs
@@ -303,11 +315,6 @@ answer is never stale. `stop()` ends the thread.
   callbacks: the session stays unaware of UPnP, and `GetTransportInfo` recomputes on demand so the
   reported state never depends on the watcher. The cost is a 0.5 s poll in the service while the
   bridge is on.
-- **`Volume`/`Mute` are stored and echoed, not mapped to the receiver**: the spike saw Kodi send
-  `SetVolume Master 100` once (Kodi's own volume sync) and nothing else. Mapping Kodi's volume to
-  the Cast receiver is the volume decision #7 asked for and has not been taken.
-- **The renderer casts without a stub** (`stub=False`): the bridge exists to give Kodi a real
-  player, so the stub server would be a socket nobody fetches. Plugin-driven casts keep the stub.
 
 ## Decisions
 
@@ -327,7 +334,8 @@ answer is never stale. `stop()` ends the thread.
   the fact that this turns on Kodi's DLNA library server on the LAN, the `playercorefactory.xml`
   rule matching `player="Diop (living-room TV)"` (user-created; diop ships none), "Play using…" as
   the per-item route, and the two known limits (no on-screen OSD/scrubber; Yatse/JSON-RPC
-  transport and times work). Drop the bridge from "Follow-up work" if it lands.
+  transport and times work). Also update the two lines the bridge makes stale: add `upnp_bridge`
+  to the configure steps' settings list, and replace the intro's "No discovery yet.".
 - `docs/design.md`: the bridge section stops being a candidate and becomes the implemented route;
   record that GENA is part of it and that the DLNA server is accepted.
 - `docs/cast-notes.md`: fill in the implementation's own measured run — the first real
@@ -360,8 +368,9 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   `SetAVTransportURI` resolves the path from the DIDL `<item id>` base64 and from a percent-encoded
   URI basename, resets `TransportStatus` to `OK` after a failed `Play`, and faults `716` for a name
   outside the library, an `escape://` URI and a directory; `Play` faults `717` for a speed other
-  than 1, `701` without a URI, `701` for a refused file (a fake `classify` returning `REFUSE`),
-  resumes instead of re-casting when paused, and otherwise calls `cast(path, title, 0.0, duration,
+  than 1, `701` without a URI, `701` for a refused file (a fake `classify` returning `REFUSE`,
+  with `notify` called with the plan's `reason`), resumes instead of re-casting when paused, and
+  otherwise calls `cast(path, title, 0.0, duration,
   prepared=…, stub=False)` with the classification's values; every row of the derived-state table
   by `subTest`, including `buffering` after `playing` vs after `loading` and a cast that ended
   while a URI is loaded; `GetPositionInfo` formats `H:MM:SS` for `RelTime`/`TrackDuration`, echoes
@@ -380,9 +389,10 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   `SUBSCRIBE /evt/ConnectionManager` posting the initial `NOTIFY` (with `SinkProtocolInfo`) to a
   local listener socket, then `UNSUBSCRIBE` `200`.
 - `tests/test_session.py` — `status()` carries `current_time`/`duration` once a `MEDIA_STATUS`
-  arrives; `pause()`/`resume()`/`seek(seconds)` send media `PAUSE`/`PLAY`/`SEEK` with the current
-  `mediaSessionId` and `SEEK`'s `currentTime`, raise `CastError` before the `LOAD` reply, and
-  `SessionManager`'s wrappers answer `{"ok": False, "error": …}` without a loaded cast;
+  arrives (and the existing exact-dict `status()`/`manager.status()` assertions are updated with
+  the new keys); `pause()`/`resume()`/`seek(seconds)` send media `PAUSE`/`PLAY`/`SEEK` with the
+  current `mediaSessionId` and `SEEK`'s `currentTime`, raise `CastError` before the `LOAD` reply,
+  and `SessionManager`'s wrappers answer `{"ok": False, "error": …}` without a loaded cast;
   `start(..., stub=False)` creates no stub server and answers `stub_url: None`; `start(...,
   prepared=…)` does not call the `prepare` seam and serves the prepared content type/duration.
 - `tests/test_kodi.py` — `settings()` returns `upnp_bridge` from the fake add-on's
@@ -396,8 +406,9 @@ controller and the physical receiver:
 
 1. **Discovery** — restart Kodi: `kodi.log` shows `created player Diop (living-room TV)` and the
    add-on logs one `diop: UPnP renderer bridge on, "Diop (living-room TV)" at http://…/dd.xml`
-   line; the renderer appears under "Play using…" on a library video. Not automated: it is Kodi's
-   controller that has to find it.
+   line; `Settings.GetSettingValue` answers `true` for `services.upnp`, `services.upnpserver` and
+   `services.upnpcontroller`; the renderer appears under "Play using…" on a library video. Not
+   automated: it is Kodi's controller that has to find it.
 2. **Play through the renderer** — set the `playercorefactory.xml` rule and play a library video:
    the TV plays it, `Player.GetActivePlayers` reports `playertype: remote`, `Player.GetProperties`
    advances `time`/`percentage` with the right `totaltime`, and `Player.GetItem.file` is the item
@@ -415,6 +426,5 @@ controller and the physical receiver:
 
 ## Open Questions
 
-- None blocking. Recorded for later: whether `services.upnp*` being off while the setting is on can
-  be detected and reported by the add-on (no verified way to read Kodi's UPnP settings from a
-  script add-on), and whether the on-screen OSD gap ever needs the stub-stream fallback (#7/#9).
+- None blocking. Recorded for later: whether the on-screen OSD gap ever needs the stub-stream
+  fallback (#7/#9).
