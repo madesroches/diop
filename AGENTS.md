@@ -122,10 +122,13 @@ code generation.
   network and Kodi (`FakeCastClient` and `FakeKodiPlayer` in `test_session.py`,
   `FakeSocket`/`FakeCastClient` in `test_cast.py`, the shared fake `xbmc*` modules installed in
   `sys.modules` by `fake_xbmc.install()`, used by `test_default.py`, `test_kodi.py` and
-  `test_context.py`). Each test module puts `plugin.video.diop/resources/lib` (and `tools/` for the
-  tools tests) on `sys.path` before importing. Threaded expectations poll with a
-  `wait_for(predicate, timeout)` helper, not `sleep`; temp dirs come from `tempfile.mkdtemp` with
-  `addCleanup`. Test names are full sentences describing behaviour
+  `test_context.py`, and `portability.symlink_or_skip()`, which creates a symlink or skips the
+  test where the OS refuses (Windows without `SeCreateSymbolicLinkPrivilege`), used by
+  `test_library.py`, `test_default.py` and `test_portability.py`). Each test module puts
+  `plugin.video.diop/resources/lib` (and `tools/` for the tools tests, and `tests/` for a module
+  importing `fake_xbmc` or `portability`) on `sys.path` before importing. Threaded expectations
+  poll with a `wait_for(predicate, timeout)` helper, not `sleep`; temp dirs come from
+  `tempfile.mkdtemp` with `addCleanup`. Test names are full sentences describing behaviour
   (`test_load_reply_with_idle_and_extended_loading_keeps_the_cast_alive`); input tables use
   `subTest`.
 - **Device facts are recorded, then pinned.** New measurements on the Streamer go into
