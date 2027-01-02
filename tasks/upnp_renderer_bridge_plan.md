@@ -80,9 +80,13 @@ service types, `RENDERER_SUBSCRIPTION_TIMEOUT = 1800`, `RENDERER_ALIVE_INTERVAL 
 
 - UDN: `uuid.uuid5(uuid.NAMESPACE_DNS, socket.gethostname() + ":plugin.video.diop")` — stable
   across restarts on the machine, no file to keep in sync, unique per machine on the LAN.
+  `service.py` computes it once and hands the same string to `upnp`'s `/dd.xml` builder (through
+  `RendererServer`) and to `SsdpResponder`.
 - Bind address: the LAN address from `media_server.resolve_lan_ip(bind_host, device_host)`, passed
-  in by `service.py`. The HTTP port is the ephemeral one from `("lan_ip", 0)`; `LOCATION` is
-  `http://<lan_ip>:<port>/dd.xml`, and the 20 s `ssdp:alive` re-announces the current port.
+  in by `service.py`. The HTTP server binds `(lan_ip, 0)` and exposes its bound port as `port`
+  (like `MediaServer.port`/`ControlServer.port`); `service.py` builds `LOCATION` as
+  `http://<lan_ip>:<RendererServer.port>/dd.xml`, and the 20 s `ssdp:alive` re-announces the
+  current port.
 - The SSDP socket binds `("", 1900)` with `SO_REUSEADDR` (and `SO_REUSEPORT` where present) so it
   shares the port with Kodi's own UPnP server, joins `239.255.255.250` on the LAN interface and
   sets `IP_MULTICAST_IF` to `<lan_ip>` for its sends (Kodi's `CurrentURI` can name the WSL
@@ -112,7 +116,7 @@ service types, `RENDERER_SUBSCRIPTION_TIMEOUT = 1800`, `RENDERER_ALIVE_INTERVAL 
 | Request | Answer |
 |---|---|
 | `GET /dd.xml` | `200`, `text/xml`, the device description: `deviceType` `urn:schemas-upnp-org:device:MediaRenderer:1`, `friendlyName` `Diop (living-room TV)`, the UDN, the manufacturer/model, and the three `<service>` entries with their `serviceType`/`serviceId`/`controlURL` `/ctrl/<service>`/`eventSubURL` `/evt/<service>`/`SCPDURL` `/scpd/<service>.xml` |
-| `GET /scpd/<service>.xml` | `200`, `text/xml`, the SCPD: `AVTransport:1` (GetTransportInfo, GetPositionInfo, GetMediaInfo, GetDeviceCapabilities, GetTransportSettings, GetCurrentTransportActions, SetAVTransportURI, SetNextAVTransportURI, Play, Pause, Stop, Seek, Next, Previous, SetPlayMode + their arguments), `ConnectionManager:1` (GetProtocolInfo, GetCurrentConnectionIDs, GetCurrentConnectionInfo), `RenderingControl:1` (ListPresets, SelectPreset, GetVolume, SetVolume, GetMute, SetMute). Evented variables: `AVTransport` `TransportState`/`TransportStatus`/`AVTransportURI`/`CurrentTrackURI`/`CurrentTrackDuration`/`CurrentTransportActions`; `ConnectionManager` `SourceProtocolInfo`/`SinkProtocolInfo`/`CurrentConnectionIDs`; `RenderingControl` `Volume`/`Mute`. Argument `relatedStateVariable` names and their `allowedValueList` spellings have to match what the handlers return (Platinum validates them). |
+| `GET /scpd/<service>.xml` | `200`, `text/xml`, the SCPD: `AVTransport:1` (GetTransportInfo, GetPositionInfo, GetMediaInfo, GetCurrentTransportActions, SetAVTransportURI, SetNextAVTransportURI, Play, Pause, Stop, Seek, Next, Previous, SetPlayMode + their arguments), `ConnectionManager:1` (GetProtocolInfo, GetCurrentConnectionIDs, GetCurrentConnectionInfo), `RenderingControl:1` (GetVolume, SetVolume, GetMute, SetMute). Evented variables: `AVTransport` `TransportState`/`TransportStatus`/`AVTransportURI`/`CurrentTrackURI`/`CurrentTrackDuration`/`CurrentTransportActions`; `ConnectionManager` `SourceProtocolInfo`/`SinkProtocolInfo`/`CurrentConnectionIDs`; `RenderingControl` `Volume`/`Mute`. Argument `relatedStateVariable` names and their `allowedValueList` spellings have to match what the handlers return (Platinum validates them). |
 | `POST /ctrl/<service>` | the SOAP action named by `SOAPACTION: "<serviceType>#<Action>"`: `200` `text/xml` with `EXT:` and the `<u:ActionResponse>` envelope, or a `500` SOAP fault carrying a `UPnPError` (`errorCode`, `errorDescription`). Unknown service → `404`; unknown action → fault `401` Invalid Action; another method on `/ctrl/*` → `405`. |
 | `SUBSCRIBE /evt/<service>` | `200` with `SID: uuid:<random>`, `TIMEOUT: Second-1800`; with `CALLBACK: <url>` and `NT: upnp:event` it registers a subscriber and posts the initial `NOTIFY` (`SEQ: 0`) with every evented property of the service; with only a `SID` it renews that subscription and answers the same `SID`. |
 | `UNSUBSCRIBE /evt/<service>` | `200` for a known `SID`, `412` otherwise; drops the subscriber. |
@@ -125,9 +129,11 @@ joining its thread — and its thread is named `diop-renderer-http`.
 SOAP parsing: `SOAPACTION` unquoted, the part after `#` is the action name; the body is parsed
 with `xml.etree.ElementTree`, the first child of `Body` is the action element and its child
 elements are the arguments by local tag name (`InstanceID`, `CurrentURI`, `CurrentURIMetaData`,
-`Speed`, `Unit`, `Target`, `Channel`, `DesiredVolume`, `DesiredMute`, `ConnectionID`). All
-handler answers are strings; the envelope escapes them. Every action takes `InstanceID` and
-only `0` is accepted (else fault `718` Invalid InstanceID).
+`Speed`, `Unit`, `Target`, `Channel`, `DesiredVolume`, `DesiredMute`, `NewPlayMode`,
+`ConnectionID`). All handler answers are strings; the envelope escapes them. Every AVTransport
+and RenderingControl action takes `InstanceID` and only `0` is accepted (else fault `718` Invalid
+InstanceID). In `ConnectionManager`, `GetProtocolInfo` and `GetCurrentConnectionIDs` take no
+arguments and `GetCurrentConnectionInfo` takes `ConnectionID` 0.
 
 GENA notify: `NOTIFY <callback path> HTTP/1.1` with `HOST`, `CONTENT-TYPE: text/xml;
 charset="utf-8"`, `CONTENT-LENGTH`, `NT: upnp:event`, `NTS: upnp:propchange`, `SID`, `SEQ`
@@ -160,9 +166,9 @@ began playback for the loaded URI), `error` (the `TransportStatus` flag: `OK` /
 
 `Play(Speed)`: `Speed` outside `1`/`1/1` → fault `717`. No resolved `path` → fault `701`
 Transition not available. If the active cast is this file and paused — `manager.status()["file"]`
-equals `library.display_name(path)` and its `state` is `paused` (`status()` carries no path, so
-same-basename files in different directories compare equal) — → `manager.resume()`, answer at
-once (the spike's second pitfall: a second cast closes the live one). Otherwise classify with
+equals `library.display_name(path)` and its `state` is `paused` — → set `started`,
+`manager.resume()`, answer at once (the spike's second pitfall: a second cast closes the live
+one). Otherwise classify with
 `format.classify(path, ffmpeg=self._ffmpeg)` right here: `REFUSE` → call `notify(plan.reason)`
 beside the log line, set `error = ERROR_OCCURED` and fault `701`, which is the measured path that
 makes Kodi show "Playback failed" beside diop's notification naming the codec.
@@ -265,10 +271,12 @@ answer is never stale. `stop()` ends the thread.
 - `kodi.settings()` gains `"upnp_bridge": addon.getSettingBool("upnp_bridge")` (new boolean setting
   in `settings.xml`, default false, and `kodi.py`'s `settings()` returns it).
 - `main()` with the setting on: resolve `lan_ip = media_server.resolve_lan_ip(bind_host,
-  device_host)`, build `MediaRenderer(manager, library_dir, roots=lambda: kodi.cast_roots(
-  library_dir), ffmpeg=settings["ffmpeg_path"], notify=kodi.notify, log=kodi.log)`, start
-  `RendererServer(renderer, lan_ip, log=kodi.log)` and `SsdpResponder(uuid, location, lan_ip,
-  log=kodi.log)`, and log one info line naming the friendly name and location. That startup runs
+  device_host)`, compute the `udn` from the uuid5 formula, build `MediaRenderer(manager,
+  library_dir, roots=lambda: kodi.cast_roots(library_dir), ffmpeg=settings["ffmpeg_path"],
+  notify=kodi.notify, log=kodi.log)`, start `RendererServer(renderer, lan_ip, udn=udn,
+  log=kodi.log)`, build `location = "http://%s:%d/dd.xml" % (lan_ip, server.port)` from the
+  server's bound port and start `SsdpResponder(udn, location, lan_ip, log=kodi.log)`, and log one
+  info line naming the friendly name and location. That startup runs
   in its own `try/except Exception`: a failure (a bad `device_host` from `resolve_lan_ip`, a busy
   UDP 1900 socket) logs at `error`, calls `kodi.notify` and leaves the bridge off with the
   control server still running. The `finally` stops only what started: SSDP, the renderer server
@@ -392,9 +400,10 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
 - `tests/test_upnp.py` — the device description and each SCPD parse with
   `xml.etree.ElementTree` and declare the services, control/event/SCPD URLs and the evented
   variables; SOAP action extraction from `SOAPACTION` (quoted and unquoted, per service); argument
-  parsing from a real `SetAVTransportURI`/`Seek`/`SetVolume` body via `subTest`; an argument value
-  containing `&`/`<` round-trips escaped in a response envelope; the fault envelope carries the
-  error code and description; the GENA property set escapes values and names the properties;
+  parsing from a real `SetAVTransportURI`/`Seek`/`SetVolume`/`SetPlayMode` body via `subTest`, and
+  an argument-less `ConnectionManager.GetProtocolInfo` body parsing to no arguments; an argument
+  value containing `&`/`<` round-trips escaped in a response envelope; the fault envelope carries
+  the error code and description; the GENA property set escapes values and names the properties;
   `SUBSCRIBE` header parsing (`CALLBACK`, `NT`, `SID`, `TIMEOUT` with and without `Second-`).
 - `tests/test_ssdp.py` — `alive_messages` produces one message per NT with the right `NT`/`USN`
   and `LOCATION`; `byebye_messages` omits `LOCATION`; `search_replies` answers a matching `ST`
@@ -409,17 +418,20 @@ Automated, from the repo root with `python3 -m unittest discover -s tests`:
   outside the library, an `escape://` URI and a directory; `Play` faults `717` for a speed other
   than 1, `701` without a URI, `701` for a refused file (a temp library file with an unsupported
   extension such as `film.avi`, which `format.classify` refuses on the extension before probing,
-  with `notify` called with the plan's `reason`), resumes instead of re-casting when paused, and
-  otherwise calls `cast(path, title, 0.0, duration, prepared=…, stub=False)` with the
-  classification's values; `Pause`/`Stop`/`Seek` turn a manager reply of
+  with `notify` called with the plan's `reason`), resumes instead of re-casting when paused —
+  after which `GetTransportInfo` reports the session's `PLAYING`/`PAUSED_PLAYBACK`, not
+  `NO_MEDIA_PRESENT` — and otherwise calls `cast(path, title, 0.0, duration, prepared=…,
+  stub=False)` with the classification's values; `Pause`/`Stop`/`Seek` turn a manager reply of
   `{"ok": False, "error": "…"}` into a SOAP fault `701` instead of `{}`; every row of the
   derived-state table by `subTest`, including `buffering` after `playing` vs after `loading` and a
   cast that ended while a URI is loaded; `GetPositionInfo` formats `H:MM:SS` for
   `RelTime`/`TrackDuration`, echoes `TrackURI`/`TrackMetaData`, and answers `NOT_IMPLEMENTED` for
   `AbsTime`; `Pause`/`Stop`/`Seek` map onto the fake manager; `Seek` faults `710` for a bad unit,
-  `711` for a bad target and `701` when the manager reports no session; `GetProtocolInfo`
-  contains the wildcard and the per-type entries; `GetVolume`/`SetVolume`/`GetMute`/`SetMute`
-  store and echo; `InstanceID` other than 0 faults `718` and an unknown action `401`;
+  `711` for a bad target and `701` when the manager reports no session; `GetProtocolInfo` called
+  with an argument-less body (no `InstanceID`, no fault `718`) contains the wildcard and the
+  per-type entries; `GetVolume`/`SetVolume`/`GetMute`/`SetMute` store and echo; `SetPlayMode`
+  answers `{}` for `NORMAL` and faults `712` otherwise; `InstanceID` other than 0 faults `718` on
+  an AVTransport or RenderingControl action, and an unknown action `401`;
   `subscribe` returns a `SID`, `poll()` after a state change notifies each subscriber's callback
   with the AVTransport properties and does not notify twice for the same state, while a failed
   callback drops the subscriber; `UNSUBSCRIBE` of an unknown `SID` is `412`.
