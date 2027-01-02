@@ -1,7 +1,7 @@
 # Cast notes
 
 What the PoC add-on (`plugin.video.diop`) and the probe (`tools/cast_probe.py`) implement, plus the
-placeholder sections the measurements and the two cheap experiments fill in on real hardware.
+measurements and experiments recorded on real hardware.
 
 ## Transport and envelope
 
@@ -105,10 +105,13 @@ WSL2's NAT address is not reachable from the TV):
 - Observed `Player.Open` with the plugin URL (`plugin://plugin.video.diop/?mode=cast&path=…`,
   percent-encoded) through Kodi's web server `http://127.0.0.1:8080/jsonrpc`:
 
-## Remux to MP4 (H.264 + AC-3)
+## Remux to MP4 (H.264 + AC-3) — former path
 
-The receiver documents no MKV, so the add-on turns an MKV into a `faststart` MP4 with ffmpeg on
-the library machine (`resources/lib/format.py`) and serves that file to the same receiver:
+The remux path was removed after issue #32 measured that the Streamer plays MKV directly (see
+"Experiment: MKV/HEVC direct playback" below); this section keeps the former invocation and the
+measurements taken while it was the add-on's path. The receiver documents no MKV, so the add-on
+used to turn an MKV into a `faststart` MP4 with ffmpeg on the library machine
+(`resources/lib/format.py`) and serve that file to the same receiver:
 
     ffprobe -v error -print_format json -show_format -show_streams <file>
     ffmpeg -nostdin -hide_banner -loglevel error -y -i <file> \
@@ -118,22 +121,23 @@ the library machine (`resources/lib/format.py`) and serves that file to the same
 - `ffprobe` is taken from the same directory as the configured `ffmpeg` (`ffprobe.exe` beside
   `ffmpeg.exe` on Windows, found by string search, not `os.path.dirname`, so a Windows setting
   resolves the same way on POSIX). `-v error -print_format json -show_format -show_streams`
-  gives the codec names and absolute stream indices the classification table uses.
+  gives the codec names and absolute stream indices (the remux mapped the indices; the
+  classification reads the codec names).
 - `-sn -dn` drops subtitles and data; `-tag:v hvc1` is added only for HEVC; the absolute
   `-map 0:<index>` indices keep MKV cover art (`disposition.attached_pic == 1`) out of the copy.
-- The remuxed file is served as `video/mp4` (`content_type_for(".mkv")` stays
-  `application/octet-stream`), the media URL keeps the film's name (`<stem>.mp4`), and `LOAD`
-  carries `contentType "video/mp4"`.
-- The whole file is remuxed before `LOAD`: the media server takes a fixed size at construction
-  and Range must be exact, so `/cast` blocks for the copy's duration (timeout 600 s). The temp
-  directory (`tempfile.mkdtemp(prefix="diop-remux-")`) is removed, best effort, after the media
-  server is stopped; on Windows a request still streaming can keep the file open and the
-  directory is then left behind.
+- The remuxed file was served as `video/mp4` (`content_type_for(".mkv")` stayed
+  `application/octet-stream`), the media URL kept the film's name (`<stem>.mp4`), and `LOAD`
+  carried `contentType "video/mp4"`.
+- The whole file was remuxed before `LOAD`: the media server takes a fixed size at construction
+  and Range must be exact, so `/cast` blocked for the copy's duration (timeout 600 s). The temp
+  directory (`tempfile.mkdtemp(prefix="diop-remux-")`) was removed, best effort, after the media
+  server was stopped; on Windows a request still streaming could keep the file open and the
+  directory was then left behind.
 
 Measured on the Google TV Streamer (`192.168.2.157`), fixture `mkv-h264-ac3.mkv` (20 s 640x360
 H.264 + AC-3, synthesized with ffmpeg's `testsrc`/`sine` filters):
 
-- Classification of those fixtures with the add-on's `format.classify()` and the real ffprobe
+- Classification of those fixtures with the then `format.classify()` and the real ffprobe
   (6.1.1): `mkv-h264-ac3.mkv` → `remux` (video `h264` index 0, audio `ac3` index 1),
   `mkv-h264-dts.mkv` → `refuse` naming `DTS`, `mkv-h264-ac3-ass.mkv` → `refuse` naming `ASS`.
 - Live cast, driven from Windows Python 3.12.4 with a Windows ffmpeg/ffprobe 9.1 (gyan.dev
@@ -151,7 +155,8 @@ H.264 + AC-3, synthesized with ffmpeg's `testsrc`/`sine` filters):
   codec DTS is not supported by the TV and diop does not transcode (...)` and
   `mkv-h264-ac3-ass.mkv` with `cannot cast mkv-h264-ac3-ass.mkv: subtitle codec ASS is not
   supported by the TV (only SRT and WebVTT text subtitles are)`; both end in state `failed`
-  without launching the receiver or creating a temp directory.
+  without launching the receiver or creating a temp directory. The subtitle refusal was dropped
+  with the remux path: the ASS fixture now plays directly to `FINISHED` (see below).
 - `diop-remux-*` temp directory: created for the remux (`%TEMP%\diop-remux-<random>\`), removed
   on teardown — `%TEMP%\diop-remux-*` was empty before the cast and after the cast ended
   (`FINISHED` at +21 s) and after `stop()`.
@@ -272,13 +277,81 @@ then `idle` on stop.
 
 ## Experiment: MKV/HEVC direct playback
 
-    python3 tools/cast_probe.py 192.168.2.157 /path/file.mkv --content-type video/mp4
-    python3 tools/cast_probe.py 192.168.2.157 /path/file.mkv --content-type video/webm
+    python3 tools/cast_probe.py 192.168.2.157 /path/file.mkv --content-type video/x-matroska
 
-- MKV with `video/mp4`:
-- MKV with `video/webm`:
-- HEVC file:
-- Conclusion for the open question in `docs/design.md`:
+Measured 2027-01-01 on the Google TV Streamer (`192.168.2.157`) from Windows Python with a
+scratch Range server and `LOAD` `streamType: "BUFFERED"` (`GET_STATUS` polling, no remux):
+
+- The 20 s fixtures `mkv-h264-ac3.mkv`, `mkv-h264-dts.mkv` and `mkv-h264-ac3-ass.mkv` all went
+  `BUFFERING` -> `PLAYING` ~0.3-0.4 s after the `LOAD` reply, reported `duration 20`, advanced
+  `currentTime` at 1x and ended `IDLE`/`FINISHED` ~20.4 s after `PLAYING`; one
+  `GET ... Range: bytes=0-` per cast.
+- The issue #32 file `HBO.The.Inventor...mkv` (1.81 GB, HEVC 1080p + AAC 5.1 + subrip, 7121.99 s):
+  the `LOAD` reply was already `PLAYING` with `videoInfo {"width": 1920, "height": 1080,
+  "hdrType": "sdr"}`, `duration 7121.99` and a `tracks` list; `LAUNCH` -> `PLAYING` 0.34 s
+  (the 2.5 s launch included in another run). Range requests: `bytes=0-`, `bytes=1811546112-`
+  (tail: MKV cues/index) and `bytes=98304-`. `SEEK` to 1800 answered `PLAYING` `currentTime 1800`,
+  and `currentTime` advanced 1800 -> 1807 over three polls with `GET` ranges `bytes=1811480576-`
+  and `bytes=563838976-`.
+- The 720p H.264/AAC MKV `10.Cloverfield.Lane.2016.720p.HDRip.800MB.MkvCage.mkv` (841 MB,
+  6212.04 s): `PLAYING` with `duration 6212.042`; `SEEK` to 900 answered `currentTime 900` with
+  `videoInfo {"width": 1280, "height": 536, "hdrType": "sdr"}`; Range requests `bytes=0-`, the
+  tail and cue offsets.
+- Conclusion for the open question in `docs/design.md`: the Streamer's Default Media Receiver
+  (mediashell) plays Matroska directly with `contentType video/x-matroska`, including HEVC and
+  H.264 video, AC-3/DTS/AAC audio tracks and SRT/ASS subtitle tracks, with Range and seek working
+  — the receiver's documented container list does not bind this device. Caveat: Cast status cannot
+  confirm audio decoding or subtitle rendering; the DTS and ASS fixtures reaching `FINISHED` proves
+  container/video playback only.
+- The `LOAD` `contentType` does not matter to this receiver: the same fixture MKV also played with
+  `video/mp4`, `video/webm` and `application/octet-stream`.
+- Library sample (68 top-level MKVs in `G:\Films`: video H.264 57 / HEVC 10, plus 4 with MJPEG
+  cover-art streams; audio AAC, AC-3, E-AC-3, DTS; subtitles `subrip`, `ass`, PGS, `dvd_subtitle`;
+  no MPEG-2/VC-1/MPEG-4 video and no TrueHD/FLAC/Opus in that sample). Direct-played as-is:
+  `Flashdance...HEVC...BONE.mkv` (HEVC + AAC + PGS), `The Salt of the Earth` (H.264 + AC-3 +
+  `dvd_subtitle`), `Deadpool.and.Wolverine.2024...H.265-FLUX.mkv` (HEVC 2160p + E-AC-3),
+  `Kingsman.The.Golden.Circle...mkv` (H.264 + AC-3 + 4 MJPEG cover-art streams),
+  `Novocaine.2025...Dual YG.mkv` (H.264 + two AC-3 tracks) and `Green Room...DTS-JYK.mkv`
+  (H.264 + DTS): all reached `PLAYING` with the correct duration and accepted `SEEK`; all but
+  Green Room then reached `FINISHED`. Green Room played from the start and seeked to 60 s fine but
+  stayed `PLAYING` with `currentTime` frozen at 5640 s and 5696 s (of 5701 s) on late seeks — its
+  cue index or tail is the suspected cause; untested codecs outside the library (MPEG-2/VC-1/
+  MPEG-4/VP8/VP9/AV1, TrueHD/FLAC/Opus/Vorbis) have no direct-play result.
+
+## Can the remux be streamed?
+
+Measured on the same device with a scratch HTTP server and ffmpeg 9.1 (Windows):
+
+- Fragmented MP4 target: `-movflags +frag_keyframe+empty_moov+default_base_moof+delay_moov
+  -frag_duration 1000000` — without `+delay_moov`, AC-3 fails with `Cannot write moov atom before
+  AC3 packets. Set the delay_moov flag to fix this.` The moov's `mvhd`/`mdhd` duration is 0 (no
+  `mehd`).
+- Served as an unknown-length HTTP/1.1 chunked response from a growing file (`Range: bytes=0-`
+  answered 200 chunked): the 20 s H.264/AC-3 and HEVC/AAC fixtures went `BUFFERING` -> `PLAYING`
+  after the first fragments (with ffmpeg throttled to 1x via `-re`) and played to `FINISHED`.
+  The receiver's reported `duration` starts at the first fragment (1.024/1.001 s) and grows as it
+  parses (1.024 -> 3.56 -> 8.56 -> 19.96); a `duration` in the `LOAD` media object is ignored.
+- `SEEK` on that growing chunked stream (to 15 s while 8.5 s was written) restarted playback at
+  `currentTime 0` and issued no new `GET` — a chunked response cannot serve Range/seek. Nearly
+  every fragment produced a `MEDIA_STATUS` push (dozens per second while copying).
+- A full-speed chunked fMP4 of the 1.81 GB HEVC film (`GET` at 2.28 s, `PLAYING` at 2.62 s) fell
+  back to `BUFFERING` at 3.06 s with `currentTime 0.227`, `duration 3.295`, and stayed there for
+  the rest of two runs (~15 s and ~9 s observed; a longer repeat was not run); the 20 s HEVC
+  fixture streamed fine, so this stall is unexplained.
+- The complete 1.81 GB fMP4 served statically with Range: the receiver issued 632 Range `GET`s in
+  12 s (one per fragment, ~0.5-1 MB each) and `GET_STATUS`/`SEEK` timed out after 5 s without
+  reaching `PLAYING` in the observed window.
+- Progressive MPEG-TS (`-f mpegts`, `video/mp2t`, complete file with Range): `IDLE`/`ERROR`
+  ~150 ms after the `GET`.
+- HLS (`-f hls -hls_time 2 -hls_playlist_type event`): H.264 + AAC played the complete EVENT
+  playlist and TS segments to `FINISHED` with `duration 20`; H.264 + AC-3 fetched the playlist
+  and `seg000.ts` then went `IDLE`/`ERROR`; a playlist growing while ffmpeg writes was not
+  completed. HLS also needs a playlist plus many segment URLs, more than one resource per cast.
+- Warm timings for the 1.81 GB film (G: USB -> C: fixture, Windows ffmpeg): `+faststart` 3.90 s,
+  fragmented (no faststart pass) 2.81 s; the issue's cold faststart run was 19.9 s.
+- Conclusion: the remux output can be streamed (fMP4 over chunked HTTP, HLS for AAC), but it loses
+  the known duration, Range/seek and quiet status updates, while direct playback of the MKV needs
+  none of it.
 
 ## Experiment: which envelope fields the Streamer insists on
 

@@ -81,7 +81,7 @@ code generation.
   (e.g. `test_range_server.py` covers `media_server.py`, `test_stub.py` covers `stub.py`,
   `test_repo_build.py` covers `build_repo.py`).
 - `docs/` — `design.md` (design, prior art, open questions), `cast-notes.md` (measured receiver
-  facts, experiment placeholders), `archive/` (superseded iroh design; do not build against it).
+  facts and experiments), `archive/` (superseded iroh design; do not build against it).
 - `tasks/`, `tasks/completed/` — design plans `<slug>_plan.md`; completed ones are moved to
   `tasks/completed/`, and each carries a `**GitHub Issue**: <url>` line for PR linking.
 - `.github/workflows/` — `ci.yml` (pull requests and dispatch: tests + `build_repo.py`) and

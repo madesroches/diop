@@ -9,24 +9,26 @@ Streamer's built-in Default Media Receiver over the home LAN: from the add-on's 
 directory, from a "Play on the living-room TV" context-menu item on any video file, or through the
 add-on's one cast URL (`plugin://plugin.video.diop/?mode=cast&path=…`), which a keymap, Yatse or
 JSON-RPC `Player.Open` can drive; `mode=cast-current` casts what Kodi is playing at its position.
-MP4-family (MP4/M4V/MOV), WebM and MP2T files are cast as-is, MKV files are remuxed to MP4 with
-ffmpeg on the library machine, and files the receiver cannot play (DTS-only audio, an MKV whose
-subtitles are only PGS/VobSub/ASS, other video codecs) are refused with a message naming the codec.
+MP4-family (MP4/M4V/MOV), WebM, MP2T and MKV files are cast as-is; the Streamer's Default Media
+Receiver plays MKV directly (HEVC/H.264 video, AAC/AC-3/E-AC-3/DTS audio, SRT/ASS/PGS/VobSub
+subtitle tracks), so no remux or copy runs on the library machine. Files the TV cannot play
+(other video codecs, DTS-only or TrueHD-only audio) are refused with a message naming the codec.
 While a cast runs Kodi keeps a silent stub player for the item — its title, art and duration — so
 a remote such as Yatse sees it as now playing, and pause/resume/stop mirror between Kodi and the
 cast; seeking is not mirrored yet. A cast whose duration is unknown (no `ffprobe` and no listitem
 duration) has no Kodi player. No discovery yet.
-The design lives in [docs/design.md](docs/design.md); the Cast protocol facts and the open
-experiments are in [docs/cast-notes.md](docs/cast-notes.md).
+The design lives in [docs/design.md](docs/design.md); the Cast protocol facts and the measurements
+are in [docs/cast-notes.md](docs/cast-notes.md).
 
 ## Install the proof of concept
 
 Requirements: Kodi 21+ on the machine that holds the library, and a Google TV Streamer on the same
-LAN. Pure Python standard library, nothing to compile. Remuxing MKV needs `ffmpeg` and its
-sibling `ffprobe` on the library machine (never vendored into the add-on): install them so they
-are on `PATH`, or set `ffmpeg_path` to the `ffmpeg` executable (`ffprobe` is taken from the same
-directory). Without `ffprobe` the add-on still casts MP4-family (MP4/M4V/MOV), WebM and MP2T files
-as-is and refuses MKV.
+LAN. Pure Python standard library, nothing to compile. When `ffprobe` is available (never vendored
+into the add-on; installed with `ffmpeg`), the add-on classifies each file and reads its duration:
+install ffmpeg so `ffprobe` is on `PATH`, or set `ffmpeg_path` to the `ffmpeg` executable
+(`ffprobe` is taken from the same directory). Without `ffprobe` the add-on casts every listed
+file as-is (the receiver then decides) and a cast with no listitem duration gets no Kodi stub
+player.
 
 ### From the Kodi repository (users, the default)
 
@@ -62,18 +64,19 @@ install from the repository.
    also enables its service, which owns the media HTTP server and the Cast session.
 2. In the add-on settings set `library_dir` to the directory holding the videos, and check
    `device_host` (`192.168.2.157`) and `device_name` (`Salle de séjour`). `bind_host` is only
-   needed on a machine with several network interfaces, and `ffmpeg_path` only when `ffmpeg` is
-   not on `PATH`.
+   needed on a machine with several network interfaces, and `ffmpeg_path` only when `ffprobe` is
+   not on `PATH` (it is taken from the `ffmpeg` executable's directory; ffmpeg itself is not run).
 3. Restart Kodi. The service reads the settings once at startup, so a settings change needs a
    restart.
 4. Open Video add-ons → Diop, pick a file. "Stop casting" is the first item of the listing.
 
-MP4, M4V, WebM, TS and MOV files are cast as-is; an MKV is stream-copied into a `faststart` MP4
-(no re-encode, subtitles dropped) before the TV is told to play it, so the cast action blocks
-for the length of the copy and shows the "Casting …" notification only afterwards. A file the
-TV cannot play — MPEG-2/VC-1 video, DTS-only or TrueHD audio, an MKV whose subtitles are only
-PGS/VobSub/ASS — is refused with a notification naming the file and the codec; audio and
-subtitles are never transcoded.
+MP4, M4V, WebM, TS, MOV and MKV files are cast as-is and served directly from the library with
+Range: no remux or copy runs. A file the TV cannot play — MPEG-2/VC-1 video, DTS-only or
+TrueHD-only audio — is refused with a notification naming the file and the codec; subtitles stay
+in the file (the receiver renders or ignores them) and audio is never transcoded. While a cast is
+being prepared (`ffprobe` classification, receiver launch and load) Kodi shows a "Preparing …"
+background progress dialog; clicking the same item again while it prepares reuses the cast in
+flight instead of restarting it, and casting another file replaces the active cast immediately.
 
 `python3 tools/cast_probe.py <host> <file>` casts one file without Kodi, for debugging the receiver
 (`--content-type`, `--connect-payload full|bare`, `--envelope full|minimal`, `--start-time SECONDS`).
